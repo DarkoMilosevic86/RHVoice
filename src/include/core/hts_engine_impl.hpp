@@ -140,6 +140,7 @@ namespace RHVoice
     numeric_property<unsigned int> int_key;
     numeric_property<double> emph_shift;
     numeric_property<double> base_pitch_shift;
+    bool_property use_dnn;
     std::unique_ptr<equalizer> eq;
     std::unique_ptr<unit_db> units;
 

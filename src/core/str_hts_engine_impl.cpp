@@ -119,6 +119,34 @@ namespace RHVoice
         catch(...) {}
 	maybe_patch_model(&(engine->ms.duration[0]), path::join(model_path, "dur.patch"));
 	maybe_patch_model(&(engine->ms.stream[0][1]), path::join(model_path, "lf0.patch"));
+	maybe_load_dnn();
+  }
+
+  void str_hts_engine_impl::maybe_load_dnn()
+  {
+    dnn::runtime::uninstall(&engine->ms);
+    dnn_runtime.reset();
+    if(!use_dnn)
+      return;
+    const char* env=std::getenv("RHVOICE_DNN");
+    if(env!=nullptr && (std::string(env)=="0" || std::string(env)=="off" || std::string(env)=="false" || std::string(env)=="no"))
+      return;
+    const std::string dnn_path(path::join(model_path, "dnn.data"));
+    if(!path::isfile(dnn_path))
+      return;
+    try
+      {
+        std::unique_ptr<dnn::runtime> r(new dnn::runtime(dnn::load_shared_model(dnn_path)));
+        r->install(&engine->ms);
+        dnn_runtime=std::move(r);
+      }
+    catch(const std::exception& e)
+      {
+        // The voice keeps working with its decision trees.
+        dnn::runtime::uninstall(&engine->ms);
+        if(std::getenv("RHVOICE_DNN_DEBUG")!=nullptr)
+          std::cerr << "RHVoice: " << dnn_path << ": " << e.what() << std::endl;
+      }
   }
 
   str_hts_engine_impl::~str_hts_engine_impl()
@@ -140,6 +168,8 @@ namespace RHVoice
     while(fill_lab_view())
       {
         HTS_Engine_refresh(engine.get());
+        if(dnn_runtime)
+          dnn_runtime->reset();
         if(!HTS_Engine_generate_state_sequence_from_strings(engine.get(),lab_view.data(), lab_view.size(), dur_mods.data()))
       throw synthesis_error();
 if(output->is_stopped())

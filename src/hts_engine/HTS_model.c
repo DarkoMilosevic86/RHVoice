@@ -844,6 +844,9 @@ void HTS_ModelSet_initialize(HTS_ModelSet * ms)
    ms->window = NULL;
    ms->stream = NULL;
    ms->gv = NULL;
+   ms->model_override.impl = NULL;
+   ms->model_override.get_duration = NULL;
+   ms->model_override.get_parameter = NULL;
 }
 
 /* HTS_ModelSet_clear: free model set */

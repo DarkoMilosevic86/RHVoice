@@ -290,7 +290,8 @@ HTS_Boolean HTS_SStreamSet_create(HTS_SStreamSet * sss, HTS_ModelSet * ms, HTS_L
    duration_vari = (double *) HTS_calloc(sss->total_state, sizeof(double));
    for (i = 0; i < HTS_Label_get_size(label); i++)
      {
-       HTS_ModelSet_get_duration(ms, HTS_Label_get_string(label, i), HTS_Label_get_parsed(label, i), duration_iw, &duration_mean[i * sss->nstate], &duration_vari[i * sss->nstate]);
+       if (ms->model_override.get_duration == NULL || !ms->model_override.get_duration(ms->model_override.impl, HTS_Label_get_string(label, i), &duration_mean[i * sss->nstate], &duration_vari[i * sss->nstate]))
+         HTS_ModelSet_get_duration(ms, HTS_Label_get_string(label, i), HTS_Label_get_parsed(label, i), duration_iw, &duration_mean[i * sss->nstate], &duration_vari[i * sss->nstate]);
        label_dur_mod=HTS_Label_get_dur_mod(label, i);
        for(j=0; j < sss->nstate; ++j)
          duration_mean[i*sss->nstate+j]*=label_dur_mod;
@@ -342,6 +343,8 @@ HTS_Boolean HTS_SStreamSet_create(HTS_SStreamSet * sss, HTS_ModelSet * ms, HTS_L
          sss->total_frame += sss->duration[state];
          for (k = 0; k < sss->nstream; k++) {
             sst = &sss->sstream[k];
+            if (ms->model_override.get_parameter != NULL && ms->model_override.get_parameter(ms->model_override.impl, k, j, HTS_Label_get_string(label, i), sst->mean[state], sst->vari[state], sst->msd ? &sst->msd[state] : NULL))
+               continue;
             if (sst->msd)
                HTS_ModelSet_get_parameter(ms, k, j, HTS_Label_get_string(label, i), HTS_Label_get_parsed(label, i), (const double *const *) parameter_iw, sst->mean[state], sst->vari[state], &sst->msd[state]);
             else

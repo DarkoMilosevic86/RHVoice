@@ -1,0 +1,387 @@
+# DNN-HMM za RHVoice — analiza, plan i status
+
+Grana: `DNN-HMM`. Ovaj dokument je radni dnevnik projekta: šta je urađeno, šta sledi,
+šta treba instalirati i kako se testira. Ažurira se posle svake faze.
+
+---
+
+## 1. Kako RHVoice danas sintetiše govor
+
+```
+tekst → jezička obrada (language.cpp, lts, fst, dtree, userdict)
+      → HTS full-context labele (hts_labeller.cpp, labelling.xml jezika)
+      → str_hts_engine_impl::do_synthesize()            [src/core/str_hts_engine_impl.cpp]
+          ├─ HTS_Engine_generate_state_sequence_from_strings
+          │    └─ HTS_SStreamSet_create                  [src/hts_engine/HTS_sstream.c]
+          │         za svaku labelu: STABLO trajanja → mean po stanju (5 stanja)
+          │         za svako stanje i stream (mgc, lf0, bap): STABLO → mean/vari/msd
+          ├─ apply_break_times / copy_units (unit_db)     ← prepisuju parametre posle stabala
+          ├─ HTS_Engine_generate_parameter_sequence      (MLPG, uz delta prozore)
+          └─ hts_vocoder_wrapper → MGLSA + mešana pobuda (bpf.txt) → zvuk
+```
+
+Važne činjenice:
+
+* **Glas = `voice.data`** (stabla + Gausovi PDF-ovi, HTS voice format 1.0), 2–3 MB po
+  frekvenciji (`16000/`, `24000/`). Zato su glasovi kompaktni.
+* **Sinteza je "streaming"**: labele se obrađuju u prozorima (`view_size`, `fixed_size`),
+  sa pamćenjem parametara između prozora (`save_params`/`restore_params`). Svaka nova
+  komponenta mora raditi lokalno (po labeli/stanju), ne nad celom rečenicom.
+* **Kompatibilnost**: `voice.cpp` prihvata svaki `format>=3` bez gornje granice. Stari
+  RHVoice bi učitao novi glas i oslonio se na `voice.data`. Zato **DNN glas uvek mora
+  imati i `voice.data` (stabla) kao rezervu** — stari engine koristi stabla, novi DNN.
+* **Trening** (Linux): `src/scripts/general/voice-building-utils` + HTS 2.x/HTK. Već daje
+  sve što DNN treba: poravnanja po stanjima (HSMMAlign), mgc/lf0/bap obeležja,
+  skup pitanja (`make-questions`), format labele (`labelling.xml`).
+
+## 2. Šta je ovde "DNN-HMM"
+
+HMM ostaje kao struktura (5 stanja po fonemu, poravnanje, MLPG), a **neuronska mreža
+zamenjuje stabla odluke**. Ulaz mreže je vektor odgovora na pitanja iz labele, izlaz su
+akustički parametri. Vokoder i MLPG ostaju isti.
+
+Izabrana varijanta: **DNN po stanju** (state-level).
+
+| | DNN po stanju (izabrano) | DNN po frejmu (Merlin) |
+|---|---|---|
+| izlaz | mean (+delta, +delta²) po stanju, msd, trajanje | parametri za svaki frejm |
+| uklapanje | tačno na mesto stabala; streaming, MLPG, pitch editor, `dur_mod`, pauze, unit_db rade bez izmena | novi streaming put, prepravka MLPG ulaza |
+| CPU | ~250 prolaza kroz mrežu po sekundi govora | ~200 prolaza/s, ali veća mreža |
+| rizik | nizak | srednji/visok |
+
+### Da li radi na CPU? Da.
+
+Primer mreže: ~1500 ulaza → 3×256 (tanh) → ~250 izlaza ≈ 0,6 M parametara.
+~1,2 MFLOP po prolazu × ~250 prolaza/s ≈ **0,3 GFLOP/s** — ispod 1% jednog jezgra
+desktopa, izvodljivo i na starim Android uređajima, bez SIMD-a. Veličina: int8 ≈ 0,6 MB.
+
+Ograničenje: vokoder (MGLSA + mešana pobuda) ostaje isti, pa ostaje i deo "HTS zvuka".
+Poboljšanje dolazi od bolje prozodije i manje "zaglađene" boje. Neuronski vokoder
+(npr. LPCNet) je posebna, kasnija faza.
+
+## 3. Arhitektura rešenja
+
+### 3.1 Engine (C/C++)
+
+* `src/hts_engine/HTS_engine.h` — nova struktura `RHVoice_model_override` u `HTS_ModelSet`
+  (pokazivači na funkcije `get_duration` / `get_parameter`). Podrazumevano NULL ⇒
+  **ponašanje identično kao pre**.
+* `src/hts_engine/HTS_sstream.c` — ako je override postavljen i vrati uspeh, koristi se
+  DNN; ako vrati neuspeh, za tu labelu/stanje koristi se stablo (sigurna rezerva).
+  Sva postojeća logika trajanja ostaje: `dur_mod`, brzina, zaokruživanje, prvi fonem.
+* `src/core/dnn_model.cpp`, `src/include/core/dnn_model.hpp` — učitavanje `dnn.data`,
+  računanje ulaznih obeležja iz labele, inferencija (f32/f16/int8), keš po labeli.
+* `src/core/str_hts_engine_impl.cpp` — ako postoji `<model_path>/dnn.data` i
+  `use_dnn` nije isključen, učita se, proveri se da li dimenzije odgovaraju
+  `voice.data` i postavi override. Bilo kakva greška ⇒ glas radi sa stablima.
+* Isključivanje: `use_dnn=false` u `voice.params` glasa, ili promenljiva okruženja
+  `RHVOICE_DNN=0` (za A/B poređenje na istom glasu).
+* Dijagnostika: `RHVOICE_DNN_DEBUG=1` ispisuje na stderr zašto `dnn.data` nije
+  prihvaćen (oštećen fajl, dimenzije ne odgovaraju `voice.data`...).
+* Jedan učitan model se deli između svih instanci engine-a (`load_shared_model`);
+  svaka instanca ima svoj `dnn::runtime` (bafere i keš), pa nema deljenog
+  promenljivog stanja između niti.
+* f16 težine se pri učitavanju pretvaraju u f32 (manji fajl, ista brzina); int8
+  ostaju int8 i u memoriji.
+
+### 3.2 Format `dnn.data` (verzija 1)
+
+Binarni, little-endian. `str` = `u16 dužina` + bajtovi (UTF-8, bez nule).
+
+```
+char[8]  magic = "RHVDNN\0\1"
+u32      version = 1
+u32      num_states                    (mora = NUM_STATES iz voice.data)
+u32      num_streams                   (mora = NUM_STREAMS)
+  za svaki stream: u32 vector_length, u32 num_windows, u32 is_msd
+--- format labele (iz labelling.xml) ---
+str      leading                       (tekst pre prvog polja, obično "")
+u32      num_fields
+  za svako polje: str suffix           (tekst posle vrednosti polja; poslednji može biti "")
+--- ulazna obeležja ---
+u32      num_questions                 (binarna: 1 ako se bilo koji obrazac poklapa)
+  za svako pitanje: u32 num_patterns, pa num_patterns × str (glob: * i ?)
+u32      num_numeric                   (brojčana: celobrojna vrednost polja, "x"/greška ⇒ 0)
+  za svako: u32 field_index
+--- mreža trajanja ---   ulaz = Q + N, izlaz = num_states (frejmovi, pre dur_mod)
+network
+f32[num_states] dur_var                (globalna varijansa; engine je trenutno ne koristi)
+--- akustička mreža ---  ulaz = Q + N + num_states (one-hot stanja)
+network                                 izlaz = Σ_s vector_length·num_windows  (mean)
+                                                + broj msd streamova (logit verovatnoće zvučnosti)
+f32[num_states][Σ_s vector_length·num_windows] var   (globalne varijanse po stanju)
+char[4]  "END!"
+```
+
+`network`:
+```
+u32 input_dim;  f32[input_dim] in_mean; f32[input_dim] in_scale      x' = (x − mean)·scale
+u32 num_layers
+  sloj: u32 in, u32 out, u32 activation (0 linear, 1 tanh, 2 relu, 3 sigmoid),
+        u32 dtype (0 f32, 1 f16, 2 int8)
+        f32: f32[out·in]   | f16: u16[out·in]   | int8: f32[out] row_scale, i8[out·in]
+        (redosled težina: red po red, W[o][i])
+        f32[out] bias
+u32 output_dim; f32[output_dim] out_mean; f32[output_dim] out_std   y = y'·std + mean
+```
+
+Pravila koja trening MORA poštovati:
+* isti delta prozori kao u `voice.data` (`*.win1..3`),
+* isti skup pitanja i isti format labele kao jezik glasa,
+* trajanja u frejmovima na osnovnom `FRAME_PERIOD`,
+* glob poklapanje (`*`, `?`) nad celim stringom labele — isto u Pythonu i C++.
+
+### 3.3 Alati
+
+* `RHVoice-dnn-tool` (gradi se samo sa `scons dev=True`, u `src/utils/`):
+  * `info <dnn.data>` — ispis zaglavlja, slojeva, veličine;
+  * `run <dnn.data> <fajl_sa_labelama>` — izlazi mreže za svaku labelu;
+  * `check <dnn.data> <testvectors.txt>` — poređenje sa Python referencom (exit ≠ 0 pri grešci).
+* `src/scripts/dnn/rhvoice_dnn.py` (Python 3 + numpy):
+  * pisanje/čitanje `dnn.data`, referentna inferencija identična C++ kodu;
+  * `make-test-model` — model sa slučajnim težinama za glas (pitanja se vade iz
+    `voice.data`), za proveru formata i engine-a. **Govor sa njim je besmislen** — služi
+    samo da se dokaže da lanac radi.
+  * `make-testvectors` — referentni izlazi za `RHVoice-dnn-tool check`.
+
+## 4. Faze i status
+
+### Faza 1 — engine (završeno na Windowsu, čeka proveru na Linux VM)
+- [x] Analiza i dokument
+- [x] Hook u HTS (`RHVoice_model_override`), bez promene ponašanja kad nije postavljen
+- [x] `dnn_model` (format, obeležja, inferencija)
+- [x] Integracija u `str_hts_engine_impl` + `use_dnn` / `RHVOICE_DNN` / `RHVOICE_DNN_DEBUG`
+- [x] Ugradnja u SCons (`src/core/SConscript`) — CMake (`file(GLOB)`) i Android.mk (`wildcard`) sami pokupe novi `.cpp`
+- [x] `RHVoice-dnn-tool` u `scons dev=True` (i u CMake `src/utils`)
+- [x] `rhvoice_dnn.py` (writer, reader, referenca, test model, testvectors)
+- [x] Test: postojeći glasovi daju identičan izlaz sa i bez izmena
+- [x] Test: C++ inferencija = Python referenca
+- [ ] Ista provera na Linux VM
+
+Rezultati testova (Windows, MSVC 14.5, x64, glas Alan 24 kHz, 2026-12-21):
+
+| test | rezultat |
+|---|---|
+| WAV originalni kod vs. novi kod bez `dnn.data` (standard i `-q min`) | bit-identičan (isti md5) |
+| `RHVOICE_DNN=0` sa `dnn.data` u glasu | bit-identičan originalu |
+| oštećen `dnn.data` | odbijen ("unexpected end of file"), glas radi sa stablima, bit-identičan |
+| `dnn.data` pogrešnih dimenzija (24k model u `16000/`) | odbijen ("vector length differs"), glas radi sa stablima |
+| sinteza sa test modelom: standard, `-q max`, `-r 0`, `-r 100`, `-t 80`, `-w 1` | radi, bez pada |
+| `RHVoice-dnn-tool check` (f32, f16, int8; 53 labele, 109 392 vrednosti) | OK, max razlika ≈ 1,2·10⁻⁶ |
+| `RHVoice-dnn-tool bench` (int8, 1469 ulaza, 3×256) | ≈ 3,1 ms po labeli ⇒ ≈ 3,7 % jednog jezgra |
+| veličina test modela (int8, 3×256, obe mreže) | 1,13 MB (voice.data istog glasa: 2,2 MB) |
+
+Napomena za bench: najveći deo vremena odlazi na poklapanje 1414 pitanja (glob);
+to je kandidat za optimizaciju u Fazi 3 (npr. pretprocesirani obrasci).
+
+### Faza 2 — trening (kod gotov, čeka pravi glas na Linux VM)
+- [x] `voice-building-utils train-dnn` (faze `align`, `prepare`, `train`)
+- [x] Poravnanja po stanjima: `HSMMAlign -f` sa finalnim HTS modelima (`re_clustered.mmf.embedded.gz`)
+- [x] Ciljevi po stanju iz `data/cmp` (isti delta prozori kao stabla): mean, msd (udeo zvučnih
+      frejmova), trajanje u frejmovima; globalne varijanse = prosečna varijansa unutar stanja
+      (sa donjom granicom kao u HTS-u)
+- [x] Trening u PyTorch-u (CPU ili CUDA), validacija na svakom 20. iskazu, early stopping
+- [x] Kvantizacija (int8 / f16 / f32) + izvoz `dnn.data` + izveštaj + testvectors
+- [x] `"use_dnn": true` u `training.cfg`: `export-voice` sam trenira (ako treba) i izvozi
+      `dnn.data` uz `voice.data`; `dnn_*` ključevi za podešavanja; bez `use_dnn` sve kao ranije
+      (zastareli `dnn.data` u izvezenom glasu se briše)
+- [x] Test na sintetičkom korpusu (Windows): ceo lanac prepare → train → check → sinteza
+- [ ] Prvi pravi glas na VM + slušni test: stabla vs DNN
+
+Novi fajlovi: `src/scripts/dnn/train_dnn.py` (trener), izmene u
+`src/scripts/general/voice-building-utils` (`train-dnn`, `export-voice`).
+
+Rezultat testa na sintetičkom korpusu (200 iskaza, 19 324 fonema; vrednosti zavise od
+fonema + šum; 25 epoha, CPU, ≈ 2 min):
+
+| | DNN int8 | DNN f32 | trivijalni prediktor |
+|---|---|---|---|
+| trajanje, RMSE po fonemu | 0,57 ms | 0,57 ms | 13,0 ms |
+| mgc, MCD po stanju | 1,73 dB | 1,71 dB | 19,0 dB |
+| lf0, RMSE | 24,7 centi | 24,6 centi | — |
+| V/UV greška | 0 % | 0 % | — |
+| `RHVoice-dnn-tool check` | OK (max razlika 1·10⁻⁵) | | |
+
+(Brojevi sa sintetičkim podacima samo dokazuju da lanac uči i da je int8 ≈ f32;
+pravi brojevi dolaze sa pravim glasom.)
+
+#### Šta `train-dnn` radi i gde šta završava
+
+Pokreće se u radnom folderu glasa (gde su `training.cfg`, `data/`, `models/`), posle
+normalnog HTS treninga. Koristi verziju iz `scripts/Config.pm` (ili `--version N`).
+
+| faza | ulaz | izlaz |
+|---|---|---|
+| `align` | `models/qst001/verN/{cmp,dur}/re_clustered.mmf.embedded.gz`, `data/labels/full.mlf`, `data/scp/train.scp` | `dnn/verN/align/*.lab` |
+| `prepare` | poravnanja, `data/cmp/*.cmp`, `voices/qst001/verN/RHVoice_<speaker>.htsvoice`, `data/questions/questions_qst001.hed`, `labelling.xml` jezika | `dnn/verN/data.npz` |
+| `train` | `data.npz` | `dnn/verN/dnn.data`, `dnn.report.json`, `dnn.testvectors.txt`, `dnn.test.lab` |
+
+Numerička polja (pozicije, brojevi slogova...) biraju se automatski iz `labelling.xml`:
+polja čije su sve vrednosti celi brojevi (ili `x`) i koja imaju bar 3 različite vrednosti.
+
+### Faza 3 — opciono
+- [ ] Varijanse koje predviđa mreža (umesto globalnih)
+- [ ] Deljenje modela među instancama engine-a (memorija)
+- [ ] SIMD (SSE/NEON) za matrično množenje
+- [ ] Neuronski vokoder
+
+## 5. Šta instalirati
+
+### Windows (razvoj, ono što već koristiš)
+Ništa novo za Fazu 1 — samo postojeći `scons dev=True` lanac.
+Za Python skriptu: `pip install numpy`.
+(Windows build u SConstruct-u traži WiX zbog instalera; bez njega se mogu graditi
+samo ciljevi, npr. `scons dev=True build/windows/x86_64/test build/windows/x86_64/utils`
+uz postavljen `WIXTOOLPATH`.)
+
+### Linux VM
+Build (Faza 1):
+```
+sudo apt install build-essential scons python3 python3-numpy pkg-config
+scons dev=True
+```
+
+Trening (Faza 2) — **jedino novo je PyTorch**. Sve ostalo je postojeći lanac za
+pravljenje glasova koji već koristiš (HTK 3.4.1 + HTS 2.3, SPTK, hts_engine, praat/reaper,
+i Python paketi za `voice-building-utils`: numpy, scipy, tqdm, pyworld).
+
+U istom Python okruženju (venv) iz kog pokrećeš `voice-building-utils`:
+```
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 -c "import torch; print(torch.__version__)"
+```
+(CPU verzija je ≈ 200 MB i sasvim dovoljna. Ako VM ima NVIDIA GPU, može obična
+`pip install torch`, pa `--device cuda`.)
+
+Provera da HSMMAlign zna `-f` (poravnanje po stanjima):
+```
+HSMMAlign 2>&1 | grep -- "-f"      # treba da ispiše red sa "-f"
+```
+
+Resursi: za glas od 1–2 sata govora (≈ 50–100 hiljada fonema) treba ≈ 2–4 GB RAM-a;
+trening na CPU-u traje okvirno 15–60 minuta.
+
+## 6. Kako napraviti DNN glas (Faza 2, Linux VM)
+
+Preduslov: RHVoice je izgrađen sa `scons dev=True` (zbog `RHVoice-dnn-tool`) i u
+Python okruženju za `voice-building-utils` je instaliran `torch`.
+
+### Automatski: `"use_dnn": true` u `training.cfg`
+
+```json
+{
+...
+"outdir": "...",
+"use_dnn": true
+}
+```
+
+Ništa drugo se ne menja u postupku (ni u tvojoj automatizovanoj skripti): kad dođe do
+`voice-building-utils export-voice`, a `use_dnn` je uključen, on:
+
+1. proveri da li `dnn/verN/dnn.data` postoji i da li je noviji od HTS modela te verzije
+   (`.htsvoice` i `re_clustered.mmf.embedded.gz`);
+2. ako ne — pokrene ceo `train-dnn` (align → prepare → train);
+3. kopira `dnn.data` u izvezeni glas, pored `voice.data`.
+
+Sa `"use_dnn": false` (ili bez tog ključa) glas se izvozi kao i ranije, samo sa
+stablima; ako je u izvezenom folderu ostao stari `dnn.data`, briše se.
+
+Opcije za `export-voice`: `--retrain-dnn` (ponovo treniraj i kad je model ažuran),
+`--no-dnn` (ovaj put ne izvozi DNN, i pored `use_dnn`).
+
+Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vrednosti):
+
+```json
+"dnn_epochs": 60,
+"dnn_hidden": 256,
+"dnn_layers": 3,
+"dnn_dur_hidden": 256,
+"dnn_dur_layers": 2,
+"dnn_dtype": "int8",
+"dnn_device": "auto",
+"dnn_jobs": 0,
+"dnn_threads": 0,
+"dnn_questions": null
+```
+(`dnn_jobs`/`dnn_threads` = 0 znači "svi procesori"; `dnn_device`: `auto`, `cpu`, `cuda`;
+`dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
+imaju prednost nad `training.cfg`.
+
+### Ručno, korak po korak
+
+```sh
+cd <radni folder glasa>                        # tu su training.cfg, data/, models/
+U=<RHVoice>/src/scripts/general/voice-building-utils
+B=<RHVoice>/local/bin
+
+python3 $U train-dnn                           # align + prepare + train (sve faze)
+#   ili pojedinačno: --stage align | prepare | train
+#   opcije: --epochs 60 --hidden 256 --layers 3 --dtype int8 --device auto --jobs 4
+
+cat dnn/ver*/dnn.report.json                   # objektivne greške (vidi ispod)
+$B/RHVoice-dnn-tool check dnn/verN/dnn.data dnn/verN/dnn.testvectors.txt   # mora: OK
+$B/RHVoice-dnn-tool info  dnn/verN/dnn.data
+
+python3 $U export-voice                        # sa "use_dnn": true kopira dnn.data
+```
+
+Slušni test (isti glas, isti tekst):
+```sh
+$B/RHVoice-test -p <Ime> -i /tmp/in.txt -o /tmp/dnn.wav
+RHVOICE_DNN=0 $B/RHVoice-test -p <Ime> -i /tmp/in.txt -o /tmp/trees.wav
+```
+Ako se `dnn.data` ne prihvati, `RHVOICE_DNN_DEBUG=1` ispisuje razlog.
+
+Kako čitati `dnn.report.json` (na odvojenom skupu iskaza, sa izvezenim int8 modelom):
+* `dur_rmse_ms_per_phone` — greška trajanja fonema; dobro je ispod ≈ 25 ms;
+* `mgc_state_mcd_db` — spektralna greška po stanju; poredi sa `baseline_mean_predictor`;
+* `lf0_rmse_cents` — greška visine tona; dobro je ispod ≈ 200 centi;
+* `vuv_error_percent` — greška zvučno/bezvučno; dobro je ispod ≈ 5 %;
+* `float32` vs `exported` — gubitak zbog int8 kvantizacije; treba da bude zanemarljiv.
+
+Ako nešto pođe naopako:
+* "not a state-level alignment" — HSMMAlign nije dao stanja (proveri `-f`);
+* "N values per frame, the voice needs M" — `data/cmp` ne odgovara `.htsvoice`
+  (pogrešna verzija ili drugi parametri analize);
+* "labels do not follow labelling.xml" — labele su pravljene sa drugim formatom jezika.
+
+## 7. Kako testirati Fazu 1 na Linux VM
+
+Sa `dev=True` programi idu u `local/bin` (biblioteke u `local/lib`) unutar
+izvornog stabla, a podaci se čitaju direktno iz `data/`. Ako `local/bin` ne
+postoji posle builda, pokreni `scons dev=True install`.
+
+```sh
+sudo apt install build-essential scons python3 python3-numpy pkg-config
+scons dev=True
+B=local/bin
+
+# 1) Regresija: isti tekst sa originalnim kodom (grana master) i sa ovom granom,
+#    bez dnn.data — WAV-ovi moraju biti identični
+echo "Hello world. This is a test of the new acoustic model." > /tmp/in.txt
+$B/RHVoice-test -p Alan -i /tmp/in.txt -o /tmp/new.wav
+md5sum /tmp/new.wav        # uporedi sa WAV-om sa master grane
+
+# 2) Labele za proveru (iz SSML-a)
+echo '<speak xml:lang="en">Hello world. This is a test, number 42.</speak>' > /tmp/in.ssml
+mkdir -p /tmp/labs && $B/RHVoice-make-hts-labels -p utt /tmp/in.ssml /tmp/labs
+cat /tmp/labs/*.lab > /tmp/all.lab
+
+# 3) Test model + poređenje C++ i Python
+python3 src/scripts/dnn/rhvoice_dnn.py make-test-model \
+    --voice-data data/voices/alan/24000/voice.data \
+    --labelling data/languages/English/labelling.xml --out /tmp/dnn.data
+python3 src/scripts/dnn/rhvoice_dnn.py make-testvectors \
+    --model /tmp/dnn.data --labels /tmp/all.lab --out /tmp/tv.txt
+$B/RHVoice-dnn-tool check /tmp/dnn.data /tmp/tv.txt      # mora: OK
+$B/RHVoice-dnn-tool info  /tmp/dnn.data
+$B/RHVoice-dnn-tool bench /tmp/dnn.data /tmp/all.lab
+
+# 4) Sinteza sa test modelom (zvuk je besmislen — slučajne težine!)
+cp /tmp/dnn.data data/voices/alan/24000/dnn.data
+RHVOICE_DNN_DEBUG=1 $B/RHVoice-test -p Alan -i /tmp/in.txt -o /tmp/dnn.wav
+RHVOICE_DNN=0       $B/RHVoice-test -p Alan -i /tmp/in.txt -o /tmp/off.wav
+md5sum /tmp/off.wav /tmp/new.wav                          # moraju biti isti
+rm data/voices/alan/24000/dnn.data                        # OBAVEZNO posle testa
+```

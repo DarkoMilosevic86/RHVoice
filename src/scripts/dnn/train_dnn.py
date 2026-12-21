@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# Copyright (C) 2026  RHVoice contributors
+
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Training of RHVoice state-level DNN models (dnn.data).
+
+Inputs (all produced by the usual RHVoice/HTS voice building process):
+  * state-level alignments (HSMMAlign -f), one .lab file per utterance:
+    "start end full_context_label[state] ..." with times in 100 ns units;
+  * HTK feature files (data/cmp/*.cmp): mgc, lf0, bap with their delta
+    windows, exactly as the decision trees were trained on;
+  * the HTS voice (.htsvoice / voice.data): stream dimensions;
+  * the question set (.hed) and the language's labelling.xml.
+
+Steps: "prepare" (features and targets -> .npz), "train" (PyTorch, CPU or
+GPU) and export to dnn.data, followed by an evaluation and test vectors for
+RHVoice-dnn-tool check. See doc/dnn-hmm/README.md.
+
+Requires: numpy, torch.
+"""
+
+import argparse
+import json
+import math
+import multiprocessing
+import os
+import re
+import struct
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rhvoice_dnn as rd  # noqa: E402
+
+LF0_UNVOICED = -1.0e+10
+
+
+# ---------------------------------------------------------------- input data
+
+def read_htk(path):
+    """Reads an HTK parameter file written by addhtkheader.pl (native byte order)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    for order in ("<", ">"):
+        n, period, size, kind = struct.unpack(order + "iihh", data[:12])
+        if n > 0 and size > 0 and size % 4 == 0 and 12 + n * size == len(data):
+            arr = np.frombuffer(data[12:], dtype=order + "f4").reshape(n, size // 4)
+            return arr.astype(np.float32), period
+    raise ValueError("Not an HTK parameter file: " + path)
+
+
+_state_re = re.compile(r"^(.*)\[(\d+)\]$")
+
+
+def read_state_alignment(path, frame_period_100ns, num_states):
+    """Returns a list of (label, [start_frame, ...], [end_frame, ...]) per phone."""
+    phones = []
+    cur = None
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            toks = line.split()
+            if len(toks) < 3:
+                continue
+            m = _state_re.match(toks[2])
+            if not m:
+                raise ValueError("%s: not a state-level alignment (HSMMAlign -f): %s" % (path, line.strip()))
+            label = m.group(1)
+            state = int(m.group(2)) - 2
+            start = int(round(int(toks[0]) / frame_period_100ns))
+            end = int(round(int(toks[1]) / frame_period_100ns))
+            if state == 0:
+                if cur is not None:
+                    phones.append(cur)
+                cur = (label, [], [])
+            if cur is None or cur[0] != label or len(cur[1]) != state:
+                raise ValueError("%s: unexpected state sequence near: %s" % (path, line.strip()))
+            cur[1].append(start)
+            cur[2].append(end)
+    if cur is not None:
+        phones.append(cur)
+    for p in phones:
+        if len(p[1]) != num_states:
+            raise ValueError("%s: phone %s has %d states" % (path, p[0], len(p[1])))
+    return phones
+
+
+class FastFeatures(object):
+    """Same features as rhvoice_dnn.label_features, using compiled regexes."""
+
+    def __init__(self, questions, leading, suffixes, numeric):
+        self.res = []
+        for patterns in questions:
+            alts = []
+            for p in patterns:
+                alts.append("".join(".*" if c == "*" else ("." if c == "?" else re.escape(c)) for c in p))
+            self.res.append(re.compile("(?:%s)\\Z" % "|".join(alts), re.S))
+        self.leading = leading
+        self.suffixes = suffixes
+        self.numeric = numeric
+
+    def __call__(self, label):
+        q = np.fromiter((1 if r.match(label) else 0 for r in self.res), dtype=np.uint8, count=len(self.res))
+        n = np.zeros(len(self.numeric), dtype=np.float32)
+        if self.numeric:
+            values = rd.split_label(label, self.leading, self.suffixes)
+            if values is not None:
+                for j, f in enumerate(self.numeric):
+                    n[j] = rd.numeric_value(values[f])
+        return q, n
+
+
+_worker_features = None
+
+
+def _init_worker(args):
+    global _worker_features
+    _worker_features = FastFeatures(*args)
+
+
+def _compute(label):
+    return _worker_features(label)
+
+
+def select_numeric_fields(labels, leading, fields, min_distinct=3):
+    """Fields whose values are integers (or 'x') with at least min_distinct distinct values."""
+    values = [set() for _ in fields]
+    ok = [True] * len(fields)
+    failed = 0
+    for lab in labels:
+        v = rd.split_label(lab, leading, [s for _, s in fields])
+        if v is None:
+            failed += 1
+            continue
+        for i, x in enumerate(v):
+            if not ok[i]:
+                continue
+            if x == "x" or x == "xx":
+                continue
+            if re.fullmatch(r"-?[0-9]+", x):
+                values[i].add(int(x))
+            else:
+                ok[i] = False
+    if failed > 0.01 * max(1, len(labels)):
+        print("WARNING: %d of %d labels do not follow labelling.xml; numeric features may be wrong" % (failed, len(labels)))
+    sel = [i for i in range(len(fields)) if ok[i] and len(values[i]) >= min_distinct]
+    return sel
+
+
+def stream_layout(voice):
+    """Column ranges of every stream in the cmp vectors (window-major per stream)."""
+    layout = []
+    o = 0
+    for s in voice["streams"]:
+        n = s["vector_length"] * s["num_windows"]
+        layout.append((o, o + n))
+        o += n
+    return layout, o
+
+
+def prepare(args):
+    voice = rd.read_voice_data_header(args.voice)
+    nstates = voice["num_states"]
+    header = voice["header"]
+    sr = int(header["SAMPLING_FREQUENCY"])
+    fp = int(header["FRAME_PERIOD"])
+    frame_period_100ns = fp * 1e7 / sr
+    layout, cmp_dim = stream_layout(voice)
+    msd_streams = [i for i, s in enumerate(voice["streams"]) if s["is_msd"]]
+
+    questions = rd.read_questions(args.questions)
+    if not questions:
+        raise SystemExit("No questions in " + args.questions)
+    leading, fields = rd.load_labelling_format(args.labelling)
+    suffixes = [s for _, s in fields]
+
+    names = sorted(f[:-4] for f in os.listdir(args.align_dir) if f.endswith(".lab"))
+    utts = []
+    all_labels = []
+    for name in names:
+        cmp_path = os.path.join(args.cmp_dir, name + ".cmp")
+        if not os.path.isfile(cmp_path):
+            print("Skipping %s: no cmp file" % name)
+            continue
+        phones = read_state_alignment(os.path.join(args.align_dir, name + ".lab"), frame_period_100ns, nstates)
+        utts.append((name, cmp_path, phones))
+        all_labels.extend(p[0] for p in phones)
+    if not utts:
+        raise SystemExit("No utterances found")
+    print("Utterances: %d, phones: %d" % (len(utts), len(all_labels)))
+
+    numeric = select_numeric_fields(all_labels, leading, fields) if args.numeric else []
+    print("Questions: %d, numeric fields: %d (%s)" % (len(questions), len(numeric),
+                                                     ", ".join(fields[i][0] for i in numeric)))
+
+    # Label features (parallel, cached per distinct label).
+    distinct = sorted(set(all_labels))
+    print("Computing features for %d distinct labels..." % len(distinct))
+    t0 = time.time()
+    init = ([p for _, p in questions], leading, suffixes, numeric)
+    with multiprocessing.Pool(args.jobs or None, initializer=_init_worker, initargs=(init,)) as pool:
+        feats = pool.map(_compute, distinct, chunksize=256)
+    index = {lab: i for i, lab in enumerate(distinct)}
+    fq = np.stack([f[0] for f in feats])
+    fn = np.stack([f[1] for f in feats]) if numeric else np.zeros((len(distinct), 0), np.float32)
+    print("  done in %.0f s" % (time.time() - t0))
+
+    # Self-check: the fast features must equal the reference implementation.
+    ref_model = rd.Model.__new__(rd.Model)
+    ref_model.questions = [p for _, p in questions]
+    ref_model.numeric = numeric
+    ref_model.label_leading = leading
+    ref_model.field_suffixes = suffixes
+    rng = np.random.default_rng(0)
+    for k in rng.choice(len(distinct), size=min(50, len(distinct)), replace=False):
+        ref = rd.label_features(ref_model, distinct[k])
+        got = np.concatenate([fq[k].astype(np.float32), fn[k]])
+        if not np.array_equal(ref, got):
+            raise SystemExit("Internal error: feature mismatch for " + distinct[k])
+
+    # Targets per phone and state.
+    P = len(all_labels)
+    phone_feat = np.zeros(P, dtype=np.int32)
+    phone_utt = np.zeros(P, dtype=np.int32)
+    dur = np.zeros((P, nstates), dtype=np.float32)
+    mean = np.zeros((P, nstates, cmp_dim), dtype=np.float32)
+    valid = np.zeros((P, nstates, cmp_dim), dtype=np.bool_)
+    voiced = np.zeros((P, nstates, len(msd_streams)), dtype=np.float32)
+    # pooled within-state variance accumulators
+    sq = np.zeros((nstates, cmp_dim), dtype=np.float64)
+    cnt = np.zeros((nstates, cmp_dim), dtype=np.float64)
+    p = 0
+    mismatched = 0
+    for u, (name, cmp_path, phones) in enumerate(utts):
+        cmp, period = read_htk(cmp_path)
+        if cmp.shape[1] != cmp_dim:
+            raise SystemExit("%s: %d values per frame, the voice needs %d" % (cmp_path, cmp.shape[1], cmp_dim))
+        T = cmp.shape[0]
+        if phones and abs(phones[-1][2][-1] - T) > 3:
+            mismatched += 1
+        for label, starts, ends in phones:
+            phone_feat[p] = index[label]
+            phone_utt[p] = u
+            for s in range(nstates):
+                a = min(starts[s], T)
+                b = min(ends[s], T)
+                dur[p, s] = ends[s] - starts[s]
+                if b <= a:
+                    continue
+                x = cmp[a:b]
+                ok = x > (LF0_UNVOICED / 2)
+                for k, si in enumerate(msd_streams):
+                    lo, hi = layout[si]
+                    voiced[p, s, k] = ok[:, lo].mean()
+                n = ok.sum(axis=0)
+                has = n > 0
+                m = np.where(ok, x, 0).sum(axis=0) / np.maximum(n, 1)
+                mean[p, s] = m
+                valid[p, s] = has
+                d = np.where(ok, x - m, 0)
+                sq[s] += (d * d).sum(axis=0)
+                cnt[s] += n
+            p += 1
+    if mismatched:
+        print("WARNING: %d utterances have alignments that do not match the cmp length" % mismatched)
+    # In msd streams, the state mean only counts when the state is mostly voiced.
+    for k, si in enumerate(msd_streams):
+        lo, hi = layout[si]
+        valid[:, :, lo:hi] &= (voiced[:, :, k:k + 1] >= 0.5)
+    variances = (sq / np.maximum(cnt, 1)).astype(np.float32)
+
+    np.savez_compressed(args.out,
+                        fq=fq, fn=fn, phone_feat=phone_feat, phone_utt=phone_utt,
+                        dur=dur, mean=mean, valid=valid, voiced=voiced, variances=variances,
+                        utt_names=np.array([u[0] for u in utts]),
+                        distinct=np.array(distinct),
+                        meta=json.dumps({
+                            "num_states": nstates,
+                            "streams": [{k: s[k] for k in ("name", "vector_length", "num_windows", "is_msd")} for s in voice["streams"]],
+                            "msd_streams": msd_streams,
+                            "questions": [p for _, p in questions],
+                            "question_names": [n for n, _ in questions],
+                            "leading": leading,
+                            "suffixes": suffixes,
+                            "field_names": [n for n, _ in fields],
+                            "numeric": numeric,
+                            "frame_ms": 1000.0 * fp / sr,
+                        }))
+    print("Written " + args.out)
+
+
+# ---------------------------------------------------------------- training
+
+def load_prepared(path):
+    d = np.load(path, allow_pickle=False)
+    data = {k: d[k] for k in d.files}
+    data["meta"] = json.loads(str(data["meta"]))
+    return data
+
+
+def split_utterances(n_utts, valid_every):
+    utt = np.arange(n_utts)
+    return utt[utt % valid_every != 0], utt[utt % valid_every == 0]
+
+
+def build_torch_net(torch, n_in, hidden, layers, n_out, dropout):
+    mods = []
+    prev = n_in
+    for _ in range(layers):
+        mods.append(torch.nn.Linear(prev, hidden))
+        mods.append(torch.nn.Tanh())
+        if dropout > 0:
+            mods.append(torch.nn.Dropout(dropout))
+        prev = hidden
+    mods.append(torch.nn.Linear(prev, n_out))
+    return torch.nn.Sequential(*mods)
+
+
+def to_rd_network(torch_net, in_mean, in_scale, out_mean, out_std, weight_type):
+    layers = []
+    linears = [m for m in torch_net if m.__class__.__name__ == "Linear"]
+    for i, lin in enumerate(linears):
+        act = rd.ACT_LINEAR if i + 1 == len(linears) else rd.ACT_TANH
+        w = lin.weight.detach().cpu().numpy().astype(np.float32)
+        b = lin.bias.detach().cpu().numpy().astype(np.float32)
+        layers.append(rd.Layer(w, b, act, weight_type))
+    return rd.Network(in_mean, in_scale, layers, out_mean, out_std)
+
+
+def fit(torch, net, make_batch, n_train, n_valid, loss_fn, args, what):
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=2)
+    best = (float("inf"), None)
+    bad = 0
+    rng = np.random.default_rng(args.seed)
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.time()
+        net.train()
+        perm = rng.permutation(n_train)
+        total = 0.0
+        for i in range(0, n_train, args.batch):
+            x, y = make_batch(perm[i:i + args.batch], True)
+            opt.zero_grad()
+            loss = loss_fn(net(x), y)
+            loss.backward()
+            opt.step()
+            total += loss.item() * len(perm[i:i + args.batch])
+        net.eval()
+        vtotal = 0.0
+        with torch.no_grad():
+            for i in range(0, n_valid, 4096):
+                idx = np.arange(i, min(n_valid, i + 4096))
+                x, y = make_batch(idx, False)
+                vtotal += float(loss_fn(net(x), y)) * len(idx)
+        vloss = vtotal / max(1, n_valid)
+        sched.step(vloss)
+        print("%s epoch %3d: train %.4f  valid %.4f  (%.0f s)" % (what, epoch, total / n_train, vloss, time.time() - t0))
+        if vloss < best[0] - 1e-4:
+            best = (vloss, {k: v.clone() for k, v in net.state_dict().items()})
+            bad = 0
+        else:
+            bad += 1
+            if bad >= args.patience:
+                print("%s: early stopping" % what)
+                break
+    net.load_state_dict(best[1])
+    return best[0]
+
+
+def evaluate(model, data, idx, layout, msd_streams, frame_ms, mgc_stream=0):
+    """Objective errors on held-out phones, with the exported (quantized) model."""
+    meta = data["meta"]
+    S = model.num_states
+    fq, fn = data["fq"], data["fn"]
+    pf = data["phone_feat"][idx]
+    feats = np.concatenate([fq[pf].astype(np.float32), fn[pf]], axis=1)
+    dur_pred = np.stack([model.predict_duration(f) for f in feats])
+    dur_true = data["dur"][idx]
+    res = {}
+    res["dur_rmse_ms_per_phone"] = float(np.sqrt(np.mean((dur_pred.sum(1) - dur_true.sum(1)) ** 2)) * frame_ms)
+    ac = np.stack([np.stack([model.predict_acoustics(f, s) for s in range(S)]) for f in feats])
+    mean, valid, voiced = data["mean"][idx], data["valid"][idx], data["voiced"][idx]
+    _, msd_total = model.msd_offsets()
+    for si, (lo, hi) in enumerate(layout):
+        name = meta["streams"][si]["name"]
+        n_static = meta["streams"][si]["vector_length"]
+        e = (ac[:, :, lo:lo + n_static] - mean[:, :, lo:lo + n_static])
+        v = valid[:, :, lo:lo + n_static]
+        if si == mgc_stream and n_static > 1:
+            ee = (e[:, :, 1:] ** 2) * v[:, :, 1:]
+            per = ee.sum(-1)
+            ok = v[:, :, 1:].all(-1)
+            res["mgc_state_mcd_db"] = float((10.0 / math.log(10)) * np.mean(np.sqrt(2 * per[ok])))
+        elif meta["streams"][si]["is_msd"]:
+            ok = v[:, :, 0]
+            res["lf0_rmse_cents"] = float(np.sqrt(np.mean(e[:, :, 0][ok] ** 2)) * 1200 / math.log(2))
+        else:
+            res["%s_rmse" % name.lower()] = float(np.sqrt(np.mean(e[v] ** 2)))
+    offs, _ = model.msd_offsets()
+    for k, si in enumerate(msd_streams):
+        p = 1 / (1 + np.exp(-ac[:, :, offs[si]]))
+        res["vuv_error_percent"] = float(np.mean((p >= 0.5) != (voiced[:, :, k] >= 0.5)) * 100)
+    return res
+
+
+def train(args):
+    import torch
+    torch.manual_seed(args.seed)
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    dev = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) or args.device == "cuda" else "cpu")
+    print("Training on", dev)
+
+    data = load_prepared(args.data)
+    meta = data["meta"]
+    S = meta["num_states"]
+    streams = meta["streams"]
+    msd_streams = meta["msd_streams"]
+    layout = []
+    o = 0
+    for s in streams:
+        n = s["vector_length"] * s["num_windows"]
+        layout.append((o, o + n))
+        o += n
+    D = o
+    nmsd = len(msd_streams)
+    fq, fn = data["fq"], data["fn"]
+    phone_feat, phone_utt = data["phone_feat"], data["phone_utt"]
+    n_utts = len(data["utt_names"])
+    tr_u, va_u = split_utterances(n_utts, args.valid_every)
+    is_valid = np.isin(phone_utt, va_u)
+    tr_p = np.nonzero(~is_valid)[0]
+    va_p = np.nonzero(is_valid)[0]
+    print("Phones: train %d, valid %d" % (len(tr_p), len(va_p)))
+
+    NQ, NN = fq.shape[1], fn.shape[1]
+    NF = NQ + NN
+    # input normalization (train phones), in chunks to limit memory
+    acc = np.zeros(NF)
+    acc2 = np.zeros(NF)
+    for i in range(0, len(tr_p), 8192):
+        fi = phone_feat[tr_p[i:i + 8192]]
+        X = np.concatenate([fq[fi].astype(np.float64), fn[fi].astype(np.float64)], axis=1)
+        acc += X.sum(0)
+        acc2 += (X * X).sum(0)
+    in_mean = (acc / len(tr_p)).astype(np.float32)
+    in_std = np.sqrt(np.maximum(acc2 / len(tr_p) - (acc / len(tr_p)) ** 2, 0))
+    in_scale = np.where(in_std > 1e-6, 1.0 / np.maximum(in_std, 1e-6), 0.0).astype(np.float32)
+    fq_t = torch.from_numpy(fq).to(dev)
+    fn_t = torch.from_numpy(fn).to(dev)
+    in_mean_t = torch.from_numpy(in_mean).to(dev)
+    in_scale_t = torch.from_numpy(in_scale).to(dev)
+    pf_t = torch.from_numpy(phone_feat.astype(np.int64)).to(dev)
+
+    def inputs(phones):
+        fi = pf_t[phones]
+        x = torch.cat([fq_t[fi].float(), fn_t[fi]], dim=1)
+        return (x - in_mean_t) * in_scale_t
+
+    # ---- duration
+    dur = data["dur"]
+    d_mean = dur[tr_p].mean(0)
+    d_std = np.maximum(dur[tr_p].std(0), 1e-3)
+    dur_n = torch.from_numpy(((dur - d_mean) / d_std).astype(np.float32)).to(dev)
+    tr_pt = torch.from_numpy(tr_p).to(dev)
+    va_pt = torch.from_numpy(va_p).to(dev)
+
+    def dur_batch(idx, training):
+        ph = (tr_pt if training else va_pt)[torch.from_numpy(np.asarray(idx)).to(dev)]
+        return inputs(ph), dur_n[ph]
+
+    dur_net = build_torch_net(torch, NF, args.dur_hidden, args.dur_layers, S, args.dropout).to(dev)
+    mse = torch.nn.MSELoss()
+    fit(torch, dur_net, dur_batch, len(tr_p), len(va_p), mse, args, "duration")
+
+    # ---- acoustics
+    mean, valid, voiced = data["mean"], data["valid"], data["voiced"]
+    tr_mean = mean[tr_p]
+    tr_valid = valid[tr_p]
+    o_mean = np.zeros(D, np.float32)
+    o_std = np.ones(D, np.float32)
+    glob_var = np.ones(D)
+    for j in range(D):
+        v = tr_mean[:, :, j][tr_valid[:, :, j]]
+        if v.size:
+            o_mean[j] = v.mean()
+            o_std[j] = max(v.std(), 1e-4)
+            glob_var[j] = v.var()
+    del tr_mean
+    mean_n = torch.from_numpy(((mean - o_mean) / o_std).astype(np.float32)).to(dev)
+    valid_t = torch.from_numpy(valid).to(dev)
+    voiced_t = torch.from_numpy(voiced).to(dev)
+    eye = torch.eye(S, device=dev)
+
+    def ac_batch(idx, training):
+        idx = torch.from_numpy(np.asarray(idx)).to(dev)
+        pairs_ph = (tr_pt if training else va_pt)[idx // S]
+        st = idx % S
+        x = torch.cat([inputs(pairs_ph), eye[st]], dim=1)
+        return x, (mean_n[pairs_ph, st], valid_t[pairs_ph, st], voiced_t[pairs_ph, st])
+
+    bce = torch.nn.BCEWithLogitsLoss()
+
+    def ac_loss(out, target):
+        y, m, vf = target
+        mf = m.float()
+        l = (((out[:, :D] - y) ** 2) * mf).sum() / mf.sum().clamp(min=1)
+        if nmsd:
+            l = l + args.vuv_weight * bce(out[:, D:], vf)
+        return l
+
+    ac_net = build_torch_net(torch, NF + S, args.hidden, args.layers, D + nmsd, args.dropout).to(dev)
+    fit(torch, ac_net, ac_batch, len(tr_p) * S, len(va_p) * S, ac_loss, args, "acoustic")
+
+    # ---- export
+    wt = rd.WEIGHT_TYPES[args.dtype]
+    ac_in_mean = np.concatenate([in_mean, np.zeros(S, np.float32)])
+    ac_in_scale = np.concatenate([in_scale, np.ones(S, np.float32)])
+    full_mean = np.concatenate([o_mean, np.zeros(nmsd, np.float32)])
+    full_std = np.concatenate([o_std, np.ones(nmsd, np.float32)])
+    variances = data["variances"].astype(np.float64)
+    # variance floor, as in HTS: a fraction of the global variance of every dimension
+    variances = np.maximum(variances, args.var_floor * np.maximum(glob_var, 1e-8)[None, :])
+    variances = np.maximum(variances, 1e-8).astype(np.float32)
+    dur_var = np.maximum(dur[tr_p].var(0), 1e-3)
+
+    def export(weight_type):
+        return rd.Model(S,
+                        [{k: s[k] for k in ("vector_length", "num_windows", "is_msd")} for s in streams],
+                        meta["leading"], meta["suffixes"], meta["questions"], meta["numeric"],
+                        to_rd_network(dur_net.cpu(), in_mean, in_scale, d_mean, d_std, weight_type),
+                        dur_var,
+                        to_rd_network(ac_net.cpu(), ac_in_mean, ac_in_scale, full_mean, full_std, weight_type),
+                        variances)
+
+    model = export(wt)
+    rd.save_model(model, args.out)
+    print("Written %s (%d bytes, %s weights)" % (args.out, os.path.getsize(args.out), args.dtype))
+    # re-read the file, to evaluate exactly what the engine will use
+    model = rd.load_model(args.out)
+
+    eval_idx = va_p[:args.eval_phones] if args.eval_phones else va_p
+    report = {"valid_phones": int(len(eval_idx)), "weights": args.dtype}
+    report["exported"] = evaluate(model, data, eval_idx, layout, msd_streams, meta["frame_ms"])
+    if wt != rd.W_F32:
+        report["float32"] = evaluate(export(rd.W_F32), data, eval_idx, layout, msd_streams, meta["frame_ms"])
+    report["baseline_mean_predictor"] = baseline(data, tr_p, eval_idx, layout, msd_streams, meta)
+    rep_path = os.path.splitext(args.out)[0] + ".report.json"
+    with open(rep_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps(report, indent=2))
+    print("Written " + rep_path)
+
+    # test vectors for RHVoice-dnn-tool check
+    tv_path = os.path.splitext(args.out)[0] + ".testvectors.txt"
+    labels = [str(data["distinct"][data["phone_feat"][p]]) for p in eval_idx[:30]]
+    lab_path = os.path.splitext(args.out)[0] + ".test.lab"
+    with open(lab_path, "w", encoding="utf-8", newline="\n") as f:
+        for lab in labels:
+            f.write(lab + "\n")
+    ns = argparse.Namespace(model=args.out, labels=lab_path, out=tv_path, max=0)
+    rd.make_testvectors(ns)
+
+
+def baseline(data, tr_p, idx, layout, msd_streams, meta):
+    """Errors of a trivial predictor (global means), to put the numbers in context."""
+    S = meta["num_states"]
+    mean, valid = data["mean"], data["valid"]
+    res = {}
+    dur = data["dur"]
+    res["dur_rmse_ms_per_phone"] = float(np.sqrt(np.mean((dur[tr_p].sum(1).mean() - dur[idx].sum(1)) ** 2)) * meta["frame_ms"])
+    lo, hi = layout[0]
+    n = meta["streams"][0]["vector_length"]
+    tm, tv = mean[tr_p], valid[tr_p]
+    m = np.array([tm[:, s, lo:lo + n][tv[:, s, lo:lo + n].all(-1)].mean(0) for s in range(S)])
+    e = mean[idx][:, :, lo + 1:lo + n] - m[None, :, 1:]
+    ok = valid[idx][:, :, lo + 1:lo + n].all(-1)
+    res["mgc_state_mcd_db"] = float((10.0 / math.log(10)) * np.mean(np.sqrt(2 * (e ** 2).sum(-1)[ok])))
+    return res
+
+
+def make_parser():
+    parser = argparse.ArgumentParser(description="Train an RHVoice state-level DNN model")
+    sub = parser.add_subparsers(dest="command")
+    sub.required = True
+
+    p = sub.add_parser("prepare", help="compute features and targets")
+    p.add_argument("--voice", required=True, help=".htsvoice / voice.data of the trained HTS voice")
+    p.add_argument("--questions", required=True, help="questions .hed file")
+    p.add_argument("--labelling", required=True, help="labelling.xml of the language")
+    p.add_argument("--align-dir", required=True, help="state-level alignments (HSMMAlign -f)")
+    p.add_argument("--cmp-dir", required=True, help="HTK feature files used for HTS training")
+    p.add_argument("--out", required=True, help="output .npz")
+    p.add_argument("--no-numeric", dest="numeric", action="store_false")
+    p.add_argument("--jobs", type=int, default=0)
+    p.set_defaults(func=prepare)
+
+    p = sub.add_parser("train", help="train and export dnn.data")
+    p.add_argument("--data", required=True, help=".npz from prepare")
+    p.add_argument("--out", required=True, help="output dnn.data")
+    p.add_argument("--hidden", type=int, default=256)
+    p.add_argument("--layers", type=int, default=3)
+    p.add_argument("--dur-hidden", type=int, default=256)
+    p.add_argument("--dur-layers", type=int, default=2)
+    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--dtype", choices=sorted(rd.WEIGHT_TYPES), default="int8")
+    p.add_argument("--epochs", type=int, default=60)
+    p.add_argument("--patience", type=int, default=6)
+    p.add_argument("--batch", type=int, default=256)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-6)
+    p.add_argument("--vuv-weight", type=float, default=1.0)
+    p.add_argument("--var-floor", type=float, default=0.01)
+    p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
+    p.add_argument("--eval-phones", type=int, default=5000)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p.set_defaults(func=train)
+    return parser
+
+
+def default_train_args(data, out, **overrides):
+    """The arguments of the train command, with the command line defaults."""
+    args = make_parser().parse_args(["train", "--data", data, "--out", out])
+    for k, v in overrides.items():
+        if not hasattr(args, k):
+            raise KeyError(k)
+        setattr(args, k, v)
+    return args
+
+
+def main():
+    args = make_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

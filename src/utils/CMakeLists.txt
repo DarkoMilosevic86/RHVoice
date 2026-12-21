@@ -21,6 +21,11 @@ target_link_libraries("RHVoice-transcribe-sentences" "RHVoice_core")
 harden("RHVoice-transcribe-sentences")
 add_sanitizers("RHVoice-transcribe-sentences")
 
+add_executable("RHVoice-dnn-tool" "${CMAKE_CURRENT_SOURCE_DIR}/dnn-tool.cpp")
+target_link_libraries("RHVoice-dnn-tool" "RHVoice_core")
+harden("RHVoice-dnn-tool")
+add_sanitizers("RHVoice-dnn-tool")
+
 if(NOT (MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 11))
 	add_executable("RHVoice-make-hts-labels" "${CMAKE_CURRENT_SOURCE_DIR}/make-hts-labels.cpp")
 	add_sanitizers("RHVoice-make-hts-labels")

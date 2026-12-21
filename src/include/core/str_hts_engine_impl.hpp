@@ -23,6 +23,7 @@
 #include "hts_engine_impl.hpp"
 #include "quality_setting.hpp"
 #include "hts_vocoder_wrapper.hpp"
+#include "dnn_model.hpp"
 
 struct _HTS_Engine;
 struct _HTS_Model;
@@ -68,6 +69,7 @@ struct par_mat_mem_t
     void copy_units();
     void apply_break_times();
     void maybe_patch_model(_HTS_Model* mod, const std::string& patch_path);
+    void maybe_load_dnn();
 
     std::unique_ptr<_HTS_Engine> engine;
     hts_vocoder_wrapper vocoder;
@@ -86,6 +88,7 @@ struct par_mat_mem_t
     std::size_t num_voiced_frames{0};
     std::size_t num_voiced_mem_frames{0};
     bool units_flag{false};
+    std::unique_ptr<dnn::runtime> dnn_runtime;
   };
 }
 #endif

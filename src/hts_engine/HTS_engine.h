@@ -165,6 +165,19 @@ typedef struct _HTS_Model {
   RHVoice_model_answer_cache_t answer_cache;
 } HTS_Model;
 
+/* RHVoice_model_override: optional replacement of the decision tree lookup
+   (used by the DNN acoustic model). When a callback is NULL or returns 0,
+   the decision trees are used, so the default behaviour is unchanged.
+   get_duration fills num_states values of mean and vari.
+   get_parameter fills vector_length*num_windows values of mean and vari
+   for the given stream and state (state_index counts from 2, as in HTS),
+   and *msd when msd is not NULL. */
+typedef struct _RHVoice_model_override {
+  void *impl;
+  int (*get_duration)(void *impl, const char *label, double *mean, double *vari);
+  int (*get_parameter)(void *impl, size_t stream_index, size_t state_index, const char *label, double *mean, double *vari, double *msd);
+} RHVoice_model_override;
+
 /* HTS_ModelSet: set of duration models, HMMs and GV models. */
 typedef struct _HTS_ModelSet {
    char *hts_voice_version;     /* version of HTS voice format */
@@ -182,6 +195,7 @@ typedef struct _HTS_ModelSet {
    HTS_Window *window;          /* window coefficients for delta */
    HTS_Model **stream;          /* parameter PDFs and trees */
    HTS_Model **gv;              /* GV PDFs and trees */
+  RHVoice_model_override model_override; /* optional replacement of the decision trees (e.g. a DNN) */
 } HTS_ModelSet;
 
 /* label ----------------------------------------------------------- */
