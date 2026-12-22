@@ -286,7 +286,21 @@ Ostalo:
 - [x] Deljenje modela među instancama engine-a (`load_shared_model`)
 - [ ] Regresiona provera na Linux VM (Faza 1)
 - [ ] Uputstvo na engleskom za RHVoice wiki (stranica o pravljenju glasa)
-- [ ] Neuronski vokoder — van plana (teško za CPU i za kompaktnost)
+
+### Faza 4 — neuronski vokoder (eksperiment, posle stabilnih DNN glasova)
+
+Ideja: opcioni fajl vokodera u folderu glasa; ako postoji i ispravan je — neuronski vokoder,
+inače stari MGLSA (isti princip kao `dnn.data` → stabla). Stari glasovi i stari core rade
+kao i do sada.
+
+* Merilo: odziv i opterećenje procesora **ne lošije od Piper-a** (Piper je referenca za
+  „dovoljno brzo“ na CPU), uz što manji fajl po glasu.
+* Kandidati: lagani vokoderi za CPU (npr. LPCNet-tip: LPC + mala rekurentna mreža), koji
+  rade u realnom vremenu na jednom jezgru.
+* Posledica: DNN bi morao da predviđa obeležja koja taj vokoder traži (drugačija od mgc/bap),
+  pa je to novi trening i novi format; Faza 2/3 ostaje kao osnova.
+* Prvo meriti: vreme do prvog zvuka (bitno za NVDA), CPU %, veličina, pa tek onda kvalitet.
+
 
 ## 5. Šta instalirati
 
