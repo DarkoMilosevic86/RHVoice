@@ -257,11 +257,34 @@ a ≈ 6,4 MB su ti međufajlovi.
 Numerička polja (pozicije, brojevi slogova...) biraju se automatski iz `labelling.xml`:
 polja čije su sve vrednosti celi brojevi (ili `x`) i koja imaju bar 3 različite vrednosti.
 
-### Faza 3 — opciono
-- [ ] Varijanse koje predviđa mreža (umesto globalnih)
-- [ ] Deljenje modela među instancama engine-a (memorija)
+### Faza 3 — dorade (redom po važnosti)
+
+DNN ne zavisi od jezika: ulazi su pitanja i polja iz `labelling.xml` i `.hed` tog jezika.
+Radi za svaki glas istreniran HTS skriptama RHVoice-a (Kvetoslava — slovački, bez ijedne
+izmene koda). Postojeći glasovi bez radnog foldera moraju se ponovo trenirati.
+
+Kvalitet zvuka:
+- [ ] Varijanse koje predviđa mreža (umesto globalnih) — glavni kandidat za metalni zvuk;
+      nova verzija formata `dnn.data` (v2), engine i dalje čita v1
+- [ ] lf0: bolje modelovanje tona (dizanje glasa) — interpolirani lf0 kroz bezvučne delove
+      pri treningu, posebna težina za kraj fraze
+- [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
+- [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
+
+Veličina i paketi:
+- [ ] `export-voice` da ne kopira međufajlove (`*.pdf`, `*.win*`, `tree-*.inf`) — ≈ 6 MB
+      manje po glasu, ulaze i u NVDA dodatak
+- [ ] Opciono: veći `%mdlf` za DNN glasove (manja stabla jer su samo rezerva)
+
+Brzina:
+- [ ] Brže poklapanje pitanja (sada glob po labeli)
 - [ ] SIMD (SSE/NEON) za matrično množenje
-- [ ] Neuronski vokoder
+
+Ostalo:
+- [x] Deljenje modela među instancama engine-a (`load_shared_model`)
+- [ ] Regresiona provera na Linux VM (Faza 1)
+- [ ] Uputstvo na engleskom za RHVoice wiki (stranica o pravljenju glasa)
+- [ ] Neuronski vokoder — van plana (teško za CPU i za kompaktnost)
 
 ## 5. Šta instalirati
 
