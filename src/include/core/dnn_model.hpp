@@ -185,7 +185,24 @@ namespace RHVoice
         return msd_offsets.at(stream);
       }
 
-      // Global variance for a state (0-based) and a stream.
+      std::uint32_t get_version() const
+      {
+        return version;
+      }
+
+      // Version 2: the acoustic network predicts log variances,
+      // and get_variance returns their floors.
+      bool predicts_variances() const
+      {
+        return version>=2;
+      }
+
+      std::size_t get_log_variance_offset(std::size_t stream) const
+      {
+        return log_var_offset+mean_offsets.at(stream);
+      }
+
+      // Variance (version 1) or variance floor (version 2) for a state (0-based) and a stream.
       const float* get_variance(std::size_t state, std::size_t stream) const
       {
         return &variances[state*var_row_size+mean_offsets.at(stream)];
@@ -202,6 +219,7 @@ namespace RHVoice
       }
 
     private:
+      std::uint32_t version{0};
       std::size_t n_states{0};
       std::vector<stream_info> streams;
       std::string label_leading;
@@ -214,6 +232,7 @@ namespace RHVoice
       std::vector<std::size_t> mean_offsets;
       std::vector<long> msd_offsets;
       std::size_t var_row_size{0};
+      std::size_t log_var_offset{0};
       std::vector<float> variances;
       std::size_t size_on_disk{0};
     };

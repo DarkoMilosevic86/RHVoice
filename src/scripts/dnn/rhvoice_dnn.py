@@ -33,7 +33,13 @@ import numpy as np
 
 FILE_MAGIC = b"RHVDNN\x00\x01"
 END_MAGIC = b"END!"
-FILE_VERSION = 1
+FILE_VERSION = 2          # written by default
+SUPPORTED_VERSIONS = (1, 2)
+# Version 1: the acoustic network predicts means and msd logits; the variances are a
+#            fixed table per state.
+# Version 2: the acoustic network also predicts the log variance of every mean
+#            (after the msd logits); the table holds the variance floors.
+MAX_LOG_VARIANCE = 30.0
 
 ACT_LINEAR, ACT_TANH, ACT_RELU, ACT_SIGMOID = 0, 1, 2, 3
 ACT_NAMES = {"linear": ACT_LINEAR, "tanh": ACT_TANH, "relu": ACT_RELU, "sigmoid": ACT_SIGMOID}
@@ -275,7 +281,8 @@ class Network(object):
 
 class Model(object):
     def __init__(self, num_states, streams, label_leading, field_suffixes, questions, numeric,
-                 dur_net, dur_var, ac_net, variances):
+                 dur_net, dur_var, ac_net, variances, version=FILE_VERSION):
+        self.version = int(version)
         self.num_states = int(num_states)
         self.streams = streams              # list of dicts: vector_length, num_windows, is_msd
         self.label_leading = label_leading
@@ -313,7 +320,31 @@ class Model(object):
                 res.append(-1)
         return res, o
 
+    def predicts_variances(self):
+        return self.version >= 2
+
+    def log_variance_offset(self):
+        """Offset of the log variances in the acoustic output (version 2)."""
+        return self.msd_offsets()[1]
+
+    def acoustic_output_size(self):
+        _, row = self.mean_offsets()
+        _, total = self.msd_offsets()
+        return total + (row if self.predicts_variances() else 0)
+
+    def variances_for(self, ac_output, state):
+        """The variances the engine uses, given the acoustic output of a state."""
+        floor = self.variances[state].astype(np.float64)
+        if not self.predicts_variances():
+            return floor
+        _, row = self.mean_offsets()
+        o = self.log_variance_offset()
+        lv = np.minimum(np.asarray(ac_output[o:o + row], dtype=np.float64), MAX_LOG_VARIANCE)
+        return np.maximum(np.exp(lv), floor)
+
     def check(self):
+        if self.version not in SUPPORTED_VERSIONS:
+            raise ValueError("unsupported version %d" % self.version)
         for f in self.numeric:
             if f >= len(self.field_suffixes):
                 raise ValueError("numeric feature refers to a missing field")
@@ -325,7 +356,7 @@ class Model(object):
         if self.ac_net.input_size != nf + self.num_states:
             raise ValueError("acoustic network input size")
         _, row = self.mean_offsets()
-        _, total = self.msd_offsets()
+        total = self.acoustic_output_size()
         if self.ac_net.output_size != total:
             raise ValueError("acoustic network output size %d != %d" % (self.ac_net.output_size, total))
         if self.variances.shape != (self.num_states, row):
@@ -455,7 +486,7 @@ def save_model(model, path):
     with open(path, "wb") as f:
         w = Writer(f)
         f.write(FILE_MAGIC)
-        w.u32(FILE_VERSION)
+        w.u32(model.version)
         w.u32(model.num_states)
         w.u32(len(model.streams))
         for s in model.streams:
@@ -486,8 +517,9 @@ def load_model(path):
         r = Reader(f.read())
     if r.take(8) != FILE_MAGIC:
         raise ValueError("bad magic")
-    if r.u32() != FILE_VERSION:
-        raise ValueError("unsupported version")
+    version = r.u32()
+    if version not in SUPPORTED_VERSIONS:
+        raise ValueError("unsupported version %d" % version)
     nstates = r.u32()
     streams = []
     for _ in range(r.u32()):
@@ -507,7 +539,8 @@ def load_model(path):
         raise ValueError("bad end marker")
     if r.pos != len(r.data):
         raise ValueError("trailing data")
-    return Model(nstates, streams, leading, suffixes, questions, numeric, dur_net, dur_var, ac_net, variances)
+    return Model(nstates, streams, leading, suffixes, questions, numeric, dur_net, dur_var, ac_net, variances,
+                 version=version)
 
 
 # ---------------------------------------------------------------- test model
@@ -560,14 +593,17 @@ def make_test_model(args):
         if s["is_msd"]:
             out_mean.append(np.array([2.0]))
             out_std.append(np.array([1.0]))
+    row = sum(s["vector_length"] * s["num_windows"] for s in streams)
+    if args.version >= 2:
+        out_mean.append(np.full(row, np.log(0.01)))
+        out_std.append(np.full(row, 0.1))
     out_mean = np.concatenate(out_mean)
     out_std = np.concatenate(out_std)
     ac_net = random_network(rng, nf + nstates, args.hidden, args.layers, len(out_mean), wt, out_mean, out_std)
-    row = sum(s["vector_length"] * s["num_windows"] for s in streams)
-    variances = np.full((nstates, row), 0.01)
+    variances = np.full((nstates, row), 0.01 if args.version < 2 else 0.001)
     model = Model(nstates, [{k: s[k] for k in ("vector_length", "num_windows", "is_msd")} for s in streams],
                   leading, suffixes, [p for _, p in questions], numeric,
-                  dur_net, np.ones(nstates), ac_net, variances)
+                  dur_net, np.ones(nstates), ac_net, variances, version=args.version)
     save_model(model, args.out)
     print("Written %s: %d questions, %d numeric features, %d + %d parameters" % (
         args.out, len(questions), len(numeric), dur_net.num_parameters(), ac_net.num_parameters()))
@@ -596,11 +632,14 @@ def make_testvectors(args):
             for s in range(model.num_states):
                 a = model.predict_acoustics(feats, s)
                 f.write("ac %d %d %s\n" % (s, len(a), fmt(a)))
+                v = model.variances_for(a, s)
+                f.write("var %d %d %s\n" % (s, len(v), fmt(v)))
     print("Written %s: %d labels" % (args.out, len(labels)))
 
 
 def info(args):
     m = load_model(args.model)
+    print("format version: %d (%s variances)" % (m.version, "predicted" if m.predicts_variances() else "fixed"))
     print("states:", m.num_states)
     for i, s in enumerate(m.streams):
         print("stream %d: vector_length=%d windows=%d msd=%d" % (i, s["vector_length"], s["num_windows"], s["is_msd"]))
@@ -646,6 +685,7 @@ def main():
     p.add_argument("--no-numeric", dest="numeric", action="store_false", help="do not use numeric label fields")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--c0", type=float, default=7.0, help="mean of the first spectral coefficient (loudness)")
+    p.add_argument("--version", type=int, choices=SUPPORTED_VERSIONS, default=FILE_VERSION, help="file format version")
     p.set_defaults(func=make_test_model)
 
     p = sub.add_parser("make-testvectors", help="reference outputs for RHVoice-dnn-tool check")

@@ -68,6 +68,8 @@ namespace
   {
     dnn::model m(model_path);
     std::cout << "file: " << model_path << " (" << m.file_size() << " bytes)" << std::endl;
+    std::cout << "format version: " << m.get_version() << " ("
+              << (m.predicts_variances()?"predicted":"fixed") << " variances)" << std::endl;
     std::cout << "states: " << m.num_states() << std::endl;
     std::size_t i=0;
     for(const auto& s: m.get_streams())
@@ -244,6 +246,27 @@ namespace
               throw std::runtime_error("Bad line: "+line);
             r.predict_acoustics(label.c_str(), state, out);
             compare("ac", out, tol, tol);
+          }
+        else if(tag=="var")
+          {
+            // The variances the engine passes to HTS, all streams in a row.
+            std::size_t state;
+            if(!(s >> state) || !read_values(s, expected))
+              throw std::runtime_error("Bad line: "+line);
+            out.clear();
+            std::vector<double> mean, vari;
+            double msd;
+            const auto& streams=r.get_model().get_streams();
+            for(std::size_t k=0; k<streams.size(); ++k)
+              {
+                mean.resize(streams[k].mean_size());
+                vari.resize(streams[k].mean_size());
+                if(!r.get_parameter(k, state+2, label.c_str(), mean.data(), vari.data(), &msd))
+                  throw std::runtime_error("get_parameter failed");
+                for(auto v: vari)
+                  out.push_back(static_cast<float>(v));
+              }
+            compare("var", out, tol, tol);
           }
         else
           throw std::runtime_error("Unknown tag: "+tag);

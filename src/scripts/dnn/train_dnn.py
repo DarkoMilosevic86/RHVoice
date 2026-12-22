@@ -241,6 +241,9 @@ def prepare(args):
     mean = np.zeros((P, nstates, cmp_dim), dtype=np.float32)
     valid = np.zeros((P, nstates, cmp_dim), dtype=np.bool_)
     voiced = np.zeros((P, nstates, len(msd_streams)), dtype=np.float32)
+    # within-state variance of the frames of every instance, and their number
+    wvar = np.zeros((P, nstates, cmp_dim), dtype=np.float32)
+    nfr = np.zeros((P, nstates, cmp_dim), dtype=np.uint16)
     # pooled within-state variance accumulators
     sq = np.zeros((nstates, cmp_dim), dtype=np.float64)
     cnt = np.zeros((nstates, cmp_dim), dtype=np.float64)
@@ -273,8 +276,11 @@ def prepare(args):
                 mean[p, s] = m
                 valid[p, s] = has
                 d = np.where(ok, x - m, 0)
-                sq[s] += (d * d).sum(axis=0)
+                ss = (d * d).sum(axis=0)
+                sq[s] += ss
                 cnt[s] += n
+                wvar[p, s] = ss / np.maximum(n, 1)
+                nfr[p, s] = np.minimum(n, 65535)
             p += 1
     if mismatched:
         print("WARNING: %d utterances have alignments that do not match the cmp length" % mismatched)
@@ -287,6 +293,7 @@ def prepare(args):
     np.savez_compressed(args.out,
                         fq=fq, fn=fn, phone_feat=phone_feat, phone_utt=phone_utt,
                         dur=dur, mean=mean, valid=valid, voiced=voiced, variances=variances,
+                        wvar=wvar, nfr=nfr,
                         utt_names=np.array([u[0] for u in utts]),
                         distinct=np.array(distinct),
                         meta=json.dumps({
@@ -415,6 +422,18 @@ def evaluate(model, data, idx, layout, msd_streams, frame_ms, mgc_stream=0):
     for k, si in enumerate(msd_streams):
         p = 1 / (1 + np.exp(-ac[:, :, offs[si]]))
         res["vuv_error_percent"] = float(np.mean((p >= 0.5) != (voiced[:, :, k] >= 0.5)) * 100)
+    if "wvar" in data:
+        # How well the variances fit the frames: Gaussian negative log likelihood per
+        # frame and dimension (lower is better), for the variances the engine will use.
+        var = np.stack([np.stack([model.variances_for(ac[i, s], s) for s in range(S)]) for i in range(len(idx))])
+        _, row = model.mean_offsets()
+        err = data["wvar"][idx].astype(np.float64) + (ac[:, :, :row] - mean) ** 2
+        w = data["nfr"][idx].astype(np.float64) * valid
+        nll = 0.5 * (np.log(2 * np.pi * var) + err / var)
+        for si, (lo, hi) in enumerate(layout):
+            name = meta["streams"][si]["name"].lower()
+            ww = w[:, :, lo:hi]
+            res["%s_frame_nll" % name] = float((nll[:, :, lo:hi] * ww).sum() / max(ww.sum(), 1))
     return res
 
 
@@ -439,6 +458,12 @@ def train(args):
         o += n
     D = o
     nmsd = len(msd_streams)
+    predict_var = args.variances == "predicted"
+    if predict_var and "wvar" not in data:
+        print("WARNING: %s was made by an older version of prepare (no per-state variances);"
+              " run the prepare stage again. Using fixed variances." % args.data)
+        predict_var = False
+    print("Variances: " + ("predicted by the network (format version 2)" if predict_var else "fixed table (format version 1)"))
     fq, fn = data["fq"], data["fn"]
     phone_feat, phone_utt = data["phone_feat"], data["phone_utt"]
     n_utts = len(data["utt_names"])
@@ -506,36 +531,92 @@ def train(args):
     valid_t = torch.from_numpy(valid).to(dev)
     voiced_t = torch.from_numpy(voiced).to(dev)
     eye = torch.eye(S, device=dev)
+    if predict_var:
+        # Targets in the normalized space of the means: variance / o_std^2.
+        wvar_t = torch.from_numpy((data["wvar"] / (o_std.astype(np.float64) ** 2)).astype(np.float32)).to(dev)
+        nfr_t = torch.from_numpy(data["nfr"].astype(np.float32)).to(dev)
+        log_floor = float(np.log(args.var_floor))
 
     def ac_batch(idx, training):
         idx = torch.from_numpy(np.asarray(idx)).to(dev)
         pairs_ph = (tr_pt if training else va_pt)[idx // S]
         st = idx % S
         x = torch.cat([inputs(pairs_ph), eye[st]], dim=1)
+        if predict_var:
+            return x, (mean_n[pairs_ph, st], valid_t[pairs_ph, st], voiced_t[pairs_ph, st],
+                       wvar_t[pairs_ph, st], nfr_t[pairs_ph, st])
         return x, (mean_n[pairs_ph, st], valid_t[pairs_ph, st], voiced_t[pairs_ph, st])
 
     bce = torch.nn.BCEWithLogitsLoss()
 
     def ac_loss(out, target):
-        y, m, vf = target
+        y, m, vf = target[:3]
         mf = m.float()
-        l = (((out[:, :D] - y) ** 2) * mf).sum() / mf.sum().clamp(min=1)
+        mu = out[:, :D]
+        l = (((mu - y) ** 2) * mf).sum() / mf.sum().clamp(min=1)
         if nmsd:
-            l = l + args.vuv_weight * bce(out[:, D:], vf)
+            l = l + args.vuv_weight * bce(out[:, D:D + nmsd], vf)
+        if predict_var:
+            # Gaussian negative log likelihood of the frames of the state, per frame,
+            # with the mean held fixed: the variance covers the spread of the frames
+            # around their own mean and the error of the predicted mean, as the
+            # variance of a leaf of an HTS tree does. Weighted by the number of frames.
+            wv, n = target[3], target[4]
+            lv = out[:, D + nmsd:].clamp(min=log_floor, max=20.0)
+            err = wv + (y - mu.detach()) ** 2
+            w = n * mf
+            nll = 0.5 * (lv + err * torch.exp(-lv))
+            l = l + args.var_weight * (nll * w).sum() / w.sum().clamp(min=1)
         return l
 
-    ac_net = build_torch_net(torch, NF + S, args.hidden, args.layers, D + nmsd, args.dropout).to(dev)
+    n_ac_out = D + nmsd + (D if predict_var else 0)
+    ac_net = build_torch_net(torch, NF + S, args.hidden, args.layers, n_ac_out, args.dropout).to(dev)
     fit(torch, ac_net, ac_batch, len(tr_p) * S, len(va_p) * S, ac_loss, args, "acoustic")
+
+    var_shift = np.zeros(D)
+    if predict_var:
+        # The variances were learned with dropout, from errors of the training data;
+        # rescale them per dimension so that they match the errors of held-out data.
+        num = torch.zeros(D, dtype=torch.float64, device=dev)
+        den = torch.zeros(D, dtype=torch.float64, device=dev)
+        ac_net.eval()
+        with torch.no_grad():
+            for i in range(0, len(va_p) * S, 4096):
+                idx = np.arange(i, min(len(va_p) * S, i + 4096))
+                x, (y, m, vf, wv, n) = ac_batch(idx, False)
+                out = ac_net(x)
+                lv = out[:, D + nmsd:].clamp(min=log_floor, max=20.0)
+                w = (n * m.float()).double()
+                ratio = ((wv + (y - out[:, :D]) ** 2) * torch.exp(-lv)).double()
+                num += (ratio * w).sum(0)
+                den += w.sum(0)
+        c = (num / den.clamp(min=1)).cpu().numpy()
+        c = np.where(den.cpu().numpy() > 0, c, 1.0)
+        var_shift = np.log(np.clip(c, 0.25, 4.0))
+        print("Variance calibration (held-out error / predicted variance): median %.2f, range %.2f .. %.2f"
+              % (np.median(c), c.min(), c.max()))
 
     # ---- export
     wt = rd.WEIGHT_TYPES[args.dtype]
     ac_in_mean = np.concatenate([in_mean, np.zeros(S, np.float32)])
     ac_in_scale = np.concatenate([in_scale, np.ones(S, np.float32)])
-    full_mean = np.concatenate([o_mean, np.zeros(nmsd, np.float32)])
-    full_std = np.concatenate([o_std, np.ones(nmsd, np.float32)])
-    variances = data["variances"].astype(np.float64)
+    full_mean = [o_mean, np.zeros(nmsd, np.float32)]
+    full_std = [o_std, np.ones(nmsd, np.float32)]
     # variance floor, as in HTS: a fraction of the global variance of every dimension
-    variances = np.maximum(variances, args.var_floor * np.maximum(glob_var, 1e-8)[None, :])
+    floors = args.var_floor * np.maximum(glob_var, 1e-8)
+    if predict_var:
+        # the network predicts log(variance / o_std^2); the output layer adds log(o_std^2)
+        full_mean.append((2.0 * np.log(o_std.astype(np.float64)) + var_shift).astype(np.float32))
+        full_std.append(np.ones(D, np.float32))
+        # the floors are applied to the normalized output, so they are exactly these
+        floors = args.var_floor * (o_std.astype(np.float64) ** 2)
+        variances = np.tile(floors[None, :], (S, 1))
+        version = 2
+    else:
+        variances = np.maximum(data["variances"].astype(np.float64), floors[None, :])
+        version = 1
+    full_mean = np.concatenate(full_mean)
+    full_std = np.concatenate(full_std)
     variances = np.maximum(variances, 1e-8).astype(np.float32)
     dur_var = np.maximum(dur[tr_p].var(0), 1e-3)
 
@@ -546,7 +627,7 @@ def train(args):
                         to_rd_network(dur_net.cpu(), in_mean, in_scale, d_mean, d_std, weight_type),
                         dur_var,
                         to_rd_network(ac_net.cpu(), ac_in_mean, ac_in_scale, full_mean, full_std, weight_type),
-                        variances)
+                        variances, version=version)
 
     model = export(wt)
     rd.save_model(model, args.out)
@@ -555,7 +636,8 @@ def train(args):
     model = rd.load_model(args.out)
 
     eval_idx = va_p[:args.eval_phones] if args.eval_phones else va_p
-    report = {"valid_phones": int(len(eval_idx)), "weights": args.dtype}
+    report = {"valid_phones": int(len(eval_idx)), "weights": args.dtype,
+              "variances": "predicted" if predict_var else "fixed"}
     report["exported"] = evaluate(model, data, eval_idx, layout, msd_streams, meta["frame_ms"])
     if wt != rd.W_F32:
         report["float32"] = evaluate(export(rd.W_F32), data, eval_idx, layout, msd_streams, meta["frame_ms"])
@@ -626,6 +708,10 @@ def make_parser():
     p.add_argument("--weight-decay", type=float, default=1e-6)
     p.add_argument("--vuv-weight", type=float, default=1.0)
     p.add_argument("--var-floor", type=float, default=0.01)
+    p.add_argument("--variances", choices=["predicted", "fixed"], default="predicted",
+                   help="predicted: the network predicts the variances (dnn.data version 2); "
+                        "fixed: one table per state (version 1)")
+    p.add_argument("--var-weight", type=float, default=0.5, help="weight of the variance loss")
     p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
     p.add_argument("--eval-phones", type=int, default=5000)
     p.add_argument("--seed", type=int, default=1)

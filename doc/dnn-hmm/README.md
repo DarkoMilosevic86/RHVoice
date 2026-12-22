@@ -84,13 +84,13 @@ Poboljšanje dolazi od bolje prozodije i manje "zaglađene" boje. Neuronski voko
 * f16 težine se pri učitavanju pretvaraju u f32 (manji fajl, ista brzina); int8
   ostaju int8 i u memoriji.
 
-### 3.2 Format `dnn.data` (verzija 1)
+### 3.2 Format `dnn.data` (verzije 1 i 2)
 
 Binarni, little-endian. `str` = `u16 dužina` + bajtovi (UTF-8, bez nule).
 
 ```
 char[8]  magic = "RHVDNN\0\1"
-u32      version = 1
+u32      version = 1 ili 2         (engine čita obe; trening podrazumevano piše 2)
 u32      num_states                    (mora = NUM_STATES iz voice.data)
 u32      num_streams                   (mora = NUM_STREAMS)
   za svaki stream: u32 vector_length, u32 num_windows, u32 is_msd
@@ -109,7 +109,10 @@ f32[num_states] dur_var                (globalna varijansa; engine je trenutno n
 --- akustička mreža ---  ulaz = Q + N + num_states (one-hot stanja)
 network                                 izlaz = Σ_s vector_length·num_windows  (mean)
                                                 + broj msd streamova (logit verovatnoće zvučnosti)
-f32[num_states][Σ_s vector_length·num_windows] var   (globalne varijanse po stanju)
+                                                + [samo v2] Σ_s vector_length·num_windows (log varijanse)
+f32[num_states][Σ_s vector_length·num_windows] var
+                                        v1: varijanse po stanju (iste za sve foneme)
+                                        v2: donje granice; varijansa = max(exp(min(log_var, 30)), var)
 char[4]  "END!"
 ```
 
@@ -264,8 +267,9 @@ Radi za svaki glas istreniran HTS skriptama RHVoice-a (Kvetoslava — slovački,
 izmene koda). Postojeći glasovi bez radnog foldera moraju se ponovo trenirati.
 
 Kvalitet zvuka:
-- [ ] Varijanse koje predviđa mreža (umesto globalnih) — glavni kandidat za metalni zvuk;
-      nova verzija formata `dnn.data` (v2), engine i dalje čita v1
+- [x] Varijanse koje predviđa mreža (format v2, 2026-12-22) — kandidat za metalni zvuk;
+      **čeka slušni test na pravom glasu**. Engine i dalje čita v1 (Kvetoslavin v1
+      `dnn.data` daje bit-identičan zvuk kao pre). Detalji ispod („Varijanse“).
 - [ ] lf0: bolje modelovanje tona (dizanje glasa) — interpolirani lf0 kroz bezvučne delove
       pri treningu, posebna težina za kraj fraze
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
@@ -358,12 +362,14 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 "dnn_dur_hidden": 256,
 "dnn_dur_layers": 2,
 "dnn_dtype": "int8",
+"dnn_variances": "predicted",
 "dnn_device": "auto",
 "dnn_jobs": 0,
 "dnn_threads": 0,
 "dnn_questions": null
 ```
 (`dnn_jobs`/`dnn_threads` = 0 znači "svi procesori"; `dnn_device`: `auto`, `cpu`, `cuda`;
+`dnn_variances`: `predicted` = mreža predviđa varijanse (v2), `fixed` = stari način (v1);
 `dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
 imaju prednost nad `training.cfg`.
 
@@ -397,7 +403,33 @@ Kako čitati `dnn.report.json` (na odvojenom skupu iskaza, sa izvezenim int8 mod
 * `mgc_state_mcd_db` — spektralna greška po stanju; poredi sa `baseline_mean_predictor`;
 * `lf0_rmse_cents` — greška visine tona; dobro je ispod ≈ 200 centi;
 * `vuv_error_percent` — greška zvučno/bezvučno; dobro je ispod ≈ 5 %;
-* `float32` vs `exported` — gubitak zbog int8 kvantizacije; treba da bude zanemarljiv.
+* `float32` vs `exported` — gubitak zbog int8 kvantizacije; treba da bude zanemarljiv;
+* `mcp_frame_nll`, `lf0_frame_nll`, `bap_frame_nll` — koliko varijanse odgovaraju frejmovima
+  (niže je bolje); služi za poređenje `predicted` i `fixed` na istom glasu.
+
+#### Varijanse (format v2)
+
+MLPG odlučuje koliko da veruje statičkim, a koliko delta obeležjima na osnovu varijansi.
+Kod stabala svaki list ima svoje; v1 je imao jednu tabelu po stanju za sve foneme, što je
+najverovatniji uzrok metalnog zvuka. U v2 akustička mreža za svako stanje predviđa i log
+varijansu svake dimenzije:
+* gubitak: Gausov NLL frejmova stanja (rasipanje frejmova oko svoje srednje vrednosti +
+  greška predviđene srednje vrednosti — isto što pokriva varijansa lista stabla), sa
+  „zamrznutom“ srednjom vrednošću, da učenje varijansi ne kvari srednje vrednosti;
+  težina `--var-weight` 0.5;
+* posle treninga kalibracija po dimenziji na odvojenim iskazima (dropout i greške na
+  trening skupu daju prevelike varijanse); ispis „Variance calibration“ u logu;
+* donja granica kao u HTS-u: `--var-floor` 0.01 × globalna varijansa.
+
+Sintetički test (200 iskaza, šum zavisan od fonema): kalibrisane varijanse, held-out
+err/var = 1,00 (fiksne: 1,68 — potcenjene); `mcp_frame_nll` −4,93 naspram −4,83 (fiksne);
+srednje vrednosti iste. C++ = Python (`RHVoice-dnn-tool check`, sada proverava i varijanse
+koje idu u HTS), max razlika 1e-5.
+
+**Da bi postojeći glas dobio v2, mora ponovo `prepare` i `train`** (nova polja u
+`data.npz`): `export-voice --retrain-dnn` ili `train-dnn --stage prepare` pa `--stage train`
+(poravnanje ne mora ponovo). Za A/B poređenje: `train-dnn --stage train --variances fixed`
+daje stari v1 od istih podataka.
 
 Ako nešto pođe naopako:
 * "not a state-level alignment" — HSMMAlign nije dao stanja (proveri `-f`);

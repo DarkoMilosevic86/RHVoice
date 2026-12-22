@@ -31,7 +31,10 @@ namespace RHVoice
     {
       const char file_magic[8]={'R','H','V','D','N','N','\0','\1'};
       const char end_magic[4]={'E','N','D','!'};
-      const std::uint32_t file_version=1;
+      // 1: fixed variance table; 2: the acoustic network also predicts log variances.
+      const std::uint32_t min_file_version=1;
+      const std::uint32_t max_file_version=2;
+      const float max_log_variance=30.0f;
 
       // Upper bounds, to reject corrupt files before allocating memory.
       const std::uint32_t max_dim=1u<<20;
@@ -346,8 +349,8 @@ namespace RHVoice
       read_bytes(in, magic, 8);
       if(std::memcmp(magic, file_magic, 8)!=0)
         throw format_error("bad magic");
-      const std::uint32_t version=read_u32(in);
-      if(version!=file_version)
+      version=read_u32(in);
+      if(version<min_file_version || version>max_file_version)
         throw format_error("unsupported version");
       n_states=read_dim(in, "num_states", 32);
       const std::uint32_t n_streams=read_dim(in, "num_streams", 16);
@@ -408,6 +411,9 @@ namespace RHVoice
           if(streams[i].is_msd)
             msd_offsets[i]=static_cast<long>(offset++);
         }
+      log_var_offset=offset;
+      if(predicts_variances())
+        offset+=var_row_size;
       if(ac_net.output_size()!=offset)
         throw format_error("acoustic network output size mismatch");
       read_floats(in, variances, n_states*var_row_size);
@@ -611,10 +617,24 @@ namespace RHVoice
       const std::size_t n=info.mean_size();
       const float* m=&ac_output[mod->get_mean_offset(stream)];
       const float* v=mod->get_variance(state, stream);
-      for(std::size_t i=0; i<n; ++i)
+      if(mod->predicts_variances())
         {
-          mean[i]=m[i];
-          vari[i]=v[i];
+          // The table holds the floors.
+          const float* lv=&ac_output[mod->get_log_variance_offset(stream)];
+          for(std::size_t i=0; i<n; ++i)
+            {
+              mean[i]=m[i];
+              const double pv=std::exp(static_cast<double>(std::min(lv[i], max_log_variance)));
+              vari[i]=(pv>v[i])?pv:v[i];
+            }
+        }
+      else
+        {
+          for(std::size_t i=0; i<n; ++i)
+            {
+              mean[i]=m[i];
+              vari[i]=v[i];
+            }
         }
       if(msd!=nullptr)
         {
