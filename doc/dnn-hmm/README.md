@@ -186,7 +186,8 @@ to je kandidat za optimizaciju u Fazi 3 (npr. pretprocesirani obrasci).
       `dnn.data` uz `voice.data`; `dnn_*` ključevi za podešavanja; bez `use_dnn` sve kao ranije
       (zastareli `dnn.data` u izvezenom glasu se briše)
 - [x] Test na sintetičkom korpusu (Windows): ceo lanac prepare → train → check → sinteza
-- [ ] Prvi pravi glas na VM + slušni test: stabla vs DNN
+- [x] Prvi pravi glas na VM (Kvetoslava-beta, slovački, 2026-12-22): radi
+- [ ] Podešavanje kvaliteta (vidi "Prvi pravi glas" ispod)
 
 Novi fajlovi: `src/scripts/dnn/train_dnn.py` (trener), izmene u
 `src/scripts/general/voice-building-utils` (`train-dnn`, `export-voice`).
@@ -205,6 +206,34 @@ fonema + šum; 25 epoha, CPU, ≈ 2 min):
 (Brojevi sa sintetičkim podacima samo dokazuju da lanac uči i da je int8 ≈ f32;
 pravi brojevi dolaze sa pravim glasom.)
 
+#### Prvi pravi glas: Kvetoslava-beta (2026-12-22)
+
+`dnn.report.json` (5000 fonema za proveru, int8):
+
+| | DNN | trivijalni prediktor |
+|---|---|---|
+| trajanje, RMSE po fonemu | 30,8 ms | 51,1 ms |
+| mgc, MCD po stanju | 4,05 dB | 9,70 dB |
+| lf0, RMSE | 212 centi | — |
+| V/UV greška | 2,2 % | — |
+| int8 vs f32 | isto | |
+
+Slušni utisak: **znatno prirodnije od stabala**, ali **metalniji zvuk** i povremeno
+**dizanje glasa** u nekim segmentima.
+
+Hipoteze (redom po verovatnoći) i šta proveriti:
+1. Metalni zvuk — globalne varijanse (po poziciji stanja) umesto varijansi po listu stabla
+   menjaju odnos statičkih i delta obeležja u MLPG-u; mreža koja predviđa i varijanse
+   (Faza 3) je najverovatnije pravo rešenje. Brza provera: `beta` (postfilter) u
+   `voice.params`, npr. 0.2 i 0.6, i poslušati da li se metal menja.
+2. Metalni/zujav zvuk — `bap` (aperiodičnost) previše "usrednjena" ⇒ previše periodična
+   pobuda; proveriti kroz eksperiment sa varijansama/bap težinom.
+3. Dizanje glasa — greške lf0 (212 centi); proveriti na kojim mestima (kraj fraze,
+   pitanje, naglasak) i da li se ponavlja na istom tekstu.
+
+Napomena: sinteza je deterministička — isti tekst uvek daje isti zvuk; različit rezultat
+daje samo novi trening (drugi seed / parametri).
+
 #### Šta `train-dnn` radi i gde šta završava
 
 Pokreće se u radnom folderu glasa (gde su `training.cfg`, `data/`, `models/`), posle
@@ -215,6 +244,15 @@ normalnog HTS treninga. Koristi verziju iz `scripts/Config.pm` (ili `--version N
 | `align` | `models/qst001/verN/{cmp,dur}/re_clustered.mmf.embedded.gz`, `data/labels/full.mlf`, `data/scp/train.scp` | `dnn/verN/align/*.lab` |
 | `prepare` | poravnanja, `data/cmp/*.cmp`, `voices/qst001/verN/RHVoice_<speaker>.htsvoice`, `data/questions/questions_qst001.hed`, `labelling.xml` jezika | `dnn/verN/data.npz` |
 | `train` | `data.npz` | `dnn/verN/dnn.data`, `dnn.report.json`, `dnn.testvectors.txt`, `dnn.test.lab` |
+
+Ceo ispis treninga (epohe, greške) se uvek dopisuje i u `dnn/verN/train-dnn.log`,
+i kad automatizovana skripta sakriva izlaz.
+
+Veličina glasa: engine pri radu čita samo `voice.data`, `bpf.txt`, `dnn.data` (i opcione
+`*.patch`, `eq.txt`, `units.*`). Fajlovi `*.pdf`, `*.win*`, `tree-*.inf` koje `export-voice`
+ostavlja su međukoraci — mnogi objavljeni glasovi (npr. mateo, zdenek, ondro) ih nemaju.
+Primer Kvetoslava-beta: ceo folder 14 MB, od toga `voice.data` 6,2 MB, `dnn.data` 1,2 MB,
+a ≈ 6,4 MB su ti međufajlovi.
 
 Numerička polja (pozicije, brojevi slogova...) biraju se automatski iz `labelling.xml`:
 polja čije su sve vrednosti celi brojevi (ili `x`) i koja imaju bar 3 različite vrednosti.

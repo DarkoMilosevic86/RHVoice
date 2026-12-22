@@ -40,6 +40,7 @@ import pathlib
 from tqdm import tqdm
 import pyworld
 import multiprocessing
+import time
 
 version_pattern=re.compile(r"(?m)^\s*\$ver\s*=\s*'(\d+)'\s*;\s*$")
 scriptdir=os.path.abspath(os.path.dirname(__file__))
@@ -1699,16 +1700,43 @@ class dnn_trainer(task):
 	def __call__(self,args):
 		self.run(version=args.version,stage=args.stage,args=args)
 
+	class tee(object):
+		# Copies the output to a log file: automated build scripts often hide it.
+		def __init__(self,*streams):
+			self.streams=streams
+
+		def write(self,data):
+			for s in self.streams:
+				s.write(data)
+				s.flush()
+
+		def flush(self):
+			for s in self.streams:
+				s.flush()
+
 	def run(self,version=0,stage="all",args=None):
 		if version>0:
 			self._version=version
+		self.workdir=os.path.join("dnn",self.version_name)
+		if not os.path.isdir(self.workdir):
+			os.makedirs(self.workdir)
+		log_path=os.path.join(self.workdir,"train-dnn.log")
+		with open(log_path,"a",encoding="utf-8") as log:
+			old_stdout,old_stderr=sys.stdout,sys.stderr
+			sys.stdout=self.tee(old_stdout,log)
+			sys.stderr=self.tee(old_stderr,log)
+			try:
+				print("==== train-dnn {} stage={} {}".format(self.version_name,stage,time.strftime("%Y-%m-%d %H:%M:%S")))
+				self.run_stages(stage,args)
+			finally:
+				sys.stdout,sys.stderr=old_stdout,old_stderr
+		print("DNN training log: {}".format(log_path))
+
+	def run_stages(self,stage,args):
 		opts=self.get_options(args)
 		print("DNN training options: "+", ".join("{}={}".format(k,v) for k,v in opts.items()))
 		sys.path.insert(0,os.path.join(scriptdir,"..","dnn"))
 		import train_dnn
-		self.workdir=os.path.join("dnn",self.version_name)
-		if not os.path.isdir(self.workdir):
-			os.makedirs(self.workdir)
 		prepared=os.path.join(self.workdir,"data.npz")
 		if stage in ["all","align"]:
 			self.align()
