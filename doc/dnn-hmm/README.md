@@ -271,10 +271,8 @@ Kvalitet zvuka:
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
 - [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
 
-Veličina i paketi:
-- [ ] `export-voice` da ne kopira međufajlove (`*.pdf`, `*.win*`, `tree-*.inf`) — ≈ 6 MB
-      manje po glasu, ulaze i u NVDA dodatak
-- [ ] Opciono: veći `%mdlf` za DNN glasove (manja stabla jer su samo rezerva)
+Veličina: međufajlove koje `export-voice` ostavlja (`*.pdf`, `*.win*`, `tree-*.inf`) ne
+diramo — to je postojeće ponašanje Olginih skripti, van ovog projekta.
 
 Brzina:
 - [ ] Brže poklapanje pitanja (sada glob po labeli)
