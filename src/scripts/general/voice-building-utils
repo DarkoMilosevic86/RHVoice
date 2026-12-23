@@ -81,6 +81,13 @@ class task(object):
 			return value.strip().lower() in ["1","true","yes","on"]
 		return bool(value)
 
+	def skip_for_dnn(self,name,reason):
+		# Steps a DNN voice does not need are skipped, so the same build script serves both kinds of voices.
+		if not self.use_dnn:
+			return False
+		print("{}: skipped, use_dnn is on ({})".format(name,reason))
+		return True
+
 	def get_analysis_params(self):
 		params=collections.OrderedDict()
 		if self.settings["sample_rate"]==16000:
@@ -1057,6 +1064,8 @@ class synthesizer(task):
 		os.remove(pitch_path)
 
 	def __call__(self,args):
+		if self.skip_for_dnn("synth","test waveforms of the old vocoder"):
+			return
 		synth_dir=os.path.join("data","synth")
 		if not os.path.isdir(synth_dir):
 			os.mkdir(synth_dir)
@@ -1455,6 +1464,8 @@ class lpf_maker(task):
 			fp.write("1 1.0\n")
 
 	def __call__(self,args):
+		if self.skip_for_dnn("make-lpf","the voice does not use these filters"):
+			return
 		self.outdir=os.path.join("voices","qst001","ver1")
 		if not os.path.exists(self.outdir):
 			os.makedirs(self.outdir)
@@ -1600,7 +1611,18 @@ class voice_exporter(task):
 		self.copy_windows("bap",3)
 		self.copy_bpf()
 
-	def dnn_is_up_to_date(self,path):
+	def remove_converted_data(self):
+		# Left in the exported voice by an earlier export without the DNN.
+		names=["{}.pdf".format(t) for t in ["mgc","lf0","bap","dur"]]
+		names.extend("tree-{}.inf".format(t) for t in ["mgc","lf0","bap","dur"])
+		names.extend("{}.win{}".format(t,i) for t in ["mgc","lf0","bap"] for i in range(1,4))
+		for name in names:
+			path=os.path.join(self.modoutdir,name)
+			if os.path.isfile(path):
+				os.remove(path)
+				print("Removed an old file the DNN voice does not need: {}".format(path))
+
+	def newer_than_hts_models(self,path):
 		if not os.path.isfile(path):
 			return False
 		t=os.path.getmtime(path)
@@ -1610,15 +1632,32 @@ class voice_exporter(task):
 				return False
 		return True
 
+	def train_dnn_if_needed(self,force):
+		trainer=dnn_trainer()
+		trainer._version=self.version
+		dnn_dir=os.path.join("dnn",self.version_name)
+		stage="all"
+		if not self.newer_than_hts_models(os.path.join(dnn_dir,"dnn.data")):
+			reason="no DNN model for the current HTS models"
+		elif force:
+			reason="--retrain-dnn"
+		elif not trainer.config_is_unchanged():
+			reason="the dnn_* settings or the trainer have changed"
+			if self.newer_than_hts_models(os.path.join(dnn_dir,"data.npz")) and trainer.prepared_is_reusable():
+				stage="train"
+		else:
+			print("The DNN model is up to date")
+			return
+		print("use_dnn is on: training the DNN model ({}; stage: {})".format(reason,stage))
+		trainer.run(version=self.version,stage=stage)
+
 	def copy_dnn(self,args):
 		# The DNN model is optional: the voice always keeps its decision trees (voice.data),
 		# so older RHVoice versions and use_dnn=false keep working.
 		outpath=os.path.join(self.modoutdir,"dnn.data")
 		inpath=os.path.join("dnn",self.version_name,"dnn.data")
 		if self.use_dnn and not args.no_dnn:
-			if args.retrain_dnn or not self.dnn_is_up_to_date(inpath):
-				print("use_dnn is on: training the DNN model")
-				dnn_trainer().run(version=self.version)
+			self.train_dnn_if_needed(args.retrain_dnn)
 			shutil.copy(inpath,outpath)
 			print("DNN model exported: {}".format(outpath))
 		elif os.path.isfile(outpath):
@@ -1637,7 +1676,11 @@ class voice_exporter(task):
 		self.save_info()
 		self.save_params()
 		self.copy_voice()
-		self.convert_data()
+		if not args.no_dnn and self.skip_for_dnn("export-voice: conversion of trees and models","the engine does not read these files"):
+			self.copy_bpf()
+			self.remove_converted_data()
+		else:
+			self.convert_data()
 		self.copy_dnn(args)
 
 class dnn_trainer(task):
@@ -1670,6 +1713,35 @@ class dnn_trainer(task):
 				value=self.settings.get("dnn_"+name,default)
 			opts[name]=value
 		return opts
+
+	def get_config_state(self):
+		# What a model depends on besides the data: the settings in training.cfg (not the
+		# command line, so a model trained by hand with other options is kept) and the trainer.
+		sys.path.insert(0,os.path.join(scriptdir,"..","dnn"))
+		import train_dnn
+		state={k:str(v) for k,v in self.get_options().items() if k not in ["device","jobs","threads"]}
+		state["trainer_version"]=str(train_dnn.TRAINER_VERSION)
+		return state
+
+	def config_path(self):
+		return os.path.join("dnn",self.version_name,"dnn.config.json")
+
+	def saved_config_state(self):
+		try:
+			with open(self.config_path(),"r") as f:
+				return json.load(f)
+		except (IOError,ValueError):
+			return None
+
+	def config_is_unchanged(self):
+		return self.saved_config_state()==self.get_config_state()
+
+	def prepared_is_reusable(self):
+		# data.npz depends on the questions only
+		saved=self.saved_config_state()
+		if saved is None:
+			return self.get_options()["questions"] is None
+		return saved.get("questions")==self.get_config_state()["questions"]
 
 	def align(self):
 		# State-level forced alignment with the final HTS models (HSMMAlign -f).
@@ -1758,6 +1830,8 @@ class dnn_trainer(task):
 				hidden=int(opts["hidden"]),layers=int(opts["layers"]),dur_hidden=int(opts["dur_hidden"]),dur_layers=int(opts["dur_layers"]),
 				dtype=opts["dtype"],epochs=int(opts["epochs"]),variances=opts["variances"],tempo=opts["tempo"],device=opts["device"],threads=int(opts["threads"]))
 			train_dnn.train(targs)
+			with open(self.config_path(),"w") as f:
+				json.dump(self.get_config_state(),f,indent=0)
 			print("DNN model: {}".format(os.path.join(self.workdir,"dnn.data")))
 
 class nccf(object):

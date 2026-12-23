@@ -311,7 +311,7 @@ Tempo (`dnn_tempo`):
   `tempo_spread_percent` (razlike u brzini između rečenica: mreža i `_recorded` snimci).
 
 Veličina: međufajlove koje `export-voice` ostavlja (`*.pdf`, `*.win*`, `tree-*.inf`) ne
-diramo — to je postojeće ponašanje Olginih skripti, van ovog projekta.
+diramo kod starih glasova — to je postojeće ponašanje Olginih skripti. Sa `use_dnn` se ne prave.
 
 Brzina:
 - [ ] Brže poklapanje pitanja (sada glob po labeli)
@@ -324,9 +324,8 @@ Ostalo:
 
 ### Faza 4 — neuronski vokoder (eksperiment, posle stabilnih DNN glasova)
 
-Ideja: opcioni fajl vokodera u folderu glasa; ako postoji i ispravan je — neuronski vokoder,
-inače stari MGLSA (isti princip kao `dnn.data` → stabla). Stari glasovi i stari core rade
-kao i do sada.
+Ideja: DNN glas dobija neuronski vokoder, a stari glasovi rade kao i do sada, sa stablima i
+MGLSA (vidi odluku ispod).
 
 * Merilo: odziv i opterećenje procesora **ne lošije od Piper-a** (Piper je referenca za
   „dovoljno brzo“ na CPU), uz što manji fajl po glasu.
@@ -335,6 +334,53 @@ kao i do sada.
 * Posledica: DNN bi morao da predviđa obeležja koja taj vokoder traži (drugačija od mgc/bap),
   pa je to novi trening i novi format; Faza 2/3 ostaje kao osnova.
 * Prvo meriti: vreme do prvog zvuka (bitno za NVDA), CPU %, veličina, pa tek onda kvalitet.
+
+#### Proba van RHVoice-a (Marija, 2026-12-23)
+
+Četiri prave rečenice; neuronski vokoder je gotov Vocos (`charactr/vocos-mel-24khz`,
+13,5 M parametara), bez doterivanja na Mariji. Stari vokoder je ponovljen u Pythonu
+(mgc reda 30, 7 bap opsega, `bpf.txt` glasa, MLSA, bez postfiltera).
+
+| | stari | Vocos |
+|---|---|---|
+| razlika mel spektra od originala | 4,4–4,8 dB | 1,1–1,2 dB |
+| CPU, jedna nit, razvojni računar | nije mereno | 3,4–4,3 % realnog vremena |
+
+Slušni utisak: kod pravih snimaka razlike nisu velike; kod **sintetizovanog govora
+neuronski je bolji**, a stari zvuči „kao da ima parče hleba u ustima“ (mutno). Dakle,
+neuronski vokoder pomaže i sa sadašnjim, zaglađenim parametrima.
+Ograničenje: Vocos je tu dobio mel izračunat iz gotovog zvuka RHVoice-a, a ne parametre mreže.
+
+#### Odluka: DNN glas je zaseban tip glasa (2026-12-23)
+
+* `"use_dnn": true` ⇒ izvozi se **samo** DNN glas: bez stabala, `voice.data` i starih međufajlova.
+  Bez `use_dnn` sve ostaje kao do sada.
+* Core: DNN glas ⇒ neuronski vokoder; stari glas ⇒ stabla i MGLSA, bez promene.
+* Ovo zamenjuje raniji princip „DNN glas uvek ima `voice.data` kao rezervu“ (odeljak 1) kad
+  Faza 4 bude gotova. Dotle izvoz ostaje kakav jeste.
+
+Posledice:
+* Ono što engine sada čita iz `voice.data` (frekvencija, trajanje frejma, delta prozori, alpha)
+  mora da pređe u DNN fajl ⇒ nova verzija formata. Oštećen DNN fajl ⇒ glas ne radi, nema rezerve.
+* Stari RHVoice ne može da koristi DNN glas. Provereno: glas bez `voice.data` se i dalje vidi u
+  spisku, ali sinteza ne uspe („HTS Engine initialization error“), a `format` u `voice.info` to ne
+  sprečava (prihvata se svaki `>=3`). Predlog: novi tip glasa koristi drugo ime opisnog fajla
+  umesto `voice.info`, pa ga stari RHVoice uopšte ne prikaže.
+* HTS trening zasad ostaje kao alat: iz njega dolaze poravnanja po stanjima (`HSMMAlign`).
+  U glas ne ulazi ništa od toga. Kasnije proveriti da li se može skratiti.
+
+#### Koraci (posle svakog se odlučuje da li se nastavlja)
+
+1. **Bez treninga:** postfilter `beta` u `voice.params` (0.2 / 0.4 / 0.6 / 0.8) protiv mutnog zvuka.
+2. **Ulaz:** sadašnji parametri mreže (mgc, lf0, bap) direktno u mali neuronski vokoder. Tako
+   DNN, MLPG, brzina i visina ostaju kakvi jesu.
+   Mel kao izlaz mreže samo ako ovo ne bude dovoljno dobro.
+3. **Trening van engine-a** (PyTorch, GPU): mali kauzalni model, ciljno 1–2 M parametara
+   (≈ 1–2 MB int8); prvo više govornika, pa doterivanje na glasu, i to na parametrima koje
+   predviđa mreža (sa trajanjima sa snimka), ne samo na pravim. Slušni test protiv MGLSA.
+4. **Merenje** pre pisanja engine-a: vreme do prvog zvuka, CPU i na slabijem uređaju, veličina.
+5. **Engine i izvoz:** novi tip glasa (vidi odluku gore), vokoder radi u delovima; stari glasovi
+   moraju dati bit-identičan zvuk kao pre.
 
 
 ## 5. Šta instalirati
@@ -392,9 +438,26 @@ Ništa drugo se ne menja u postupku (ni u tvojoj automatizovanoj skripti): kad d
 `voice-building-utils export-voice`, a `use_dnn` je uključen, on:
 
 1. proveri da li `dnn/verN/dnn.data` postoji i da li je noviji od HTS modela te verzije
-   (`.htsvoice` i `re_clustered.mmf.embedded.gz`);
-2. ako ne — pokrene ceo `train-dnn` (align → prepare → train);
+   (`.htsvoice` i `re_clustered.mmf.embedded.gz`); ako ne — pokrene ceo `train-dnn`
+   (align → prepare → train);
+2. ako su se od tada promenila `dnn_*` podešavanja u `training.cfg` ili sam trener
+   (`TRAINER_VERSION` u `train_dnn.py`), trenira ponovo; kad može, samo fazu `train`.
+   Stanje se pamti u `dnn/verN/dnn.config.json`. Model ručno istreniran sa drugim opcijama
+   komandne linije se zadržava dok se ne promeni `training.cfg`;
 3. kopira `dnn.data` u izvezeni glas, pored `voice.data`.
+
+Skripta za automatizaciju poziva iste komande za oba tipa glasa; `voice-building-utils` sam
+preskače ono što DNN glasu ne treba i ispiše „skipped, use_dnn is on“:
+
+| komanda | sa `use_dnn` |
+|---|---|
+| `make-lpf` | preskače se (glas ne koristi te filtere) |
+| `synth` | preskače se (probni zvuk starog vokodera) |
+| `export-voice` | bez konverzije u `*.pdf`, `*.win*`, `tree-*.inf`; ako su ostali od ranije, briše ih iz izvezenog glasa; `bpf.txt` i `voice.data` ostaju |
+| sve ostalo | radi kao i do sada, potrebno je i za DNN |
+
+`voice.data` ostaje dok ne bude gotova Faza 4. Provereno na Mariji-beta (24 kHz): zvuk je
+bit-identičan bez tih međufajlova, a glas je 8,5 umesto 15 MB (obe frekvencije).
 
 Sa `"use_dnn": false` (ili bez tog ključa) glas se izvozi kao i ranije, samo sa
 stablima; ako je u izvezenom folderu ostao stari `dnn.data`, briše se.

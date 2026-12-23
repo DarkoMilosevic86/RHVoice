@@ -325,6 +325,9 @@ def split_utterances(n_utts, valid_every):
     return utt[utt % valid_every != 0], utt[utt % valid_every == 0]
 
 
+# Increase when the same data would give a different model: export-voice then trains again.
+TRAINER_VERSION = 2
+
 PAUSE_NAMES = ("pau", "sil")
 
 
