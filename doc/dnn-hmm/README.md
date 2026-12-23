@@ -298,6 +298,16 @@ Kvalitet zvuka:
       **čeka slušni test na pravom glasu**. Detalji ispod („Tempo“).
 - [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
 
+Šapat na kraju rečenice (`dnn_vowels`, 2026-12-23):
+* Marija-beta je na tački prelazila u šapat. Mereno na 35 rečenica koje se završavaju
+  samoglasnikom (zvučni deo poslednjih 0,3 s / broj šaptavih krajeva): snimci 51 % / 9,
+  stabla 82 % / 0, DNN 72 % / 4. Govornica šapuće, a mreža to nauči.
+* Nije uzrok: donja granica f0 od 100 Hz (≈ 1 % rečenica), niti prag `voicing` u
+  `voice.params` (0.5–0.1 skoro bez razlike).
+* `voiced`: bezvučna stanja samoglasnika (`vc="+"` u `phonemes.xml`) uče se kao zvučna, a
+  njihov `bap` (šum) se ne uči. Suglasnici su nepromenjeni. **Čeka slušni test.**
+* `original`: kao na snimcima.
+
 Tempo (`dnn_tempo`):
 * `even`: izmeri se brzina svake rečenice (bez pauza, u odnosu na prosek istog fonema na
   istom mestu u frazi) i trajanja se svedu na prosečan tempo; uz to duge pauze imaju manju
@@ -476,6 +486,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 "dnn_dtype": "int8",
 "dnn_variances": "predicted",
 "dnn_tempo": "even",
+"dnn_vowels": "voiced",
 "dnn_device": "auto",
 "dnn_jobs": 0,
 "dnn_threads": 0,
@@ -484,6 +495,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 (`dnn_jobs`/`dnn_threads` = 0 znači "svi procesori"; `dnn_device`: `auto`, `cpu`, `cuda`;
 `dnn_variances`: `predicted` = mreža predviđa varijanse (v2), `fixed` = stari način (v1);
 `dnn_tempo`: `even` = ujednačen tempo, `original` = kao na snimcima;
+`dnn_vowels`: `voiced` = samoglasnici se uče kao zvučni, `original` = kao na snimcima;
 `dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
 imaju prednost nad `training.cfg`.
 

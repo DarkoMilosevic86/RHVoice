@@ -1698,12 +1698,13 @@ class dnn_trainer(task):
 		subparser.add_argument("--epochs",type=int)
 		subparser.add_argument("--variances",choices=["predicted","fixed"])
 		subparser.add_argument("--tempo",choices=["even","original"])
+		subparser.add_argument("--vowels",choices=["voiced","original"])
 		subparser.add_argument("--device",choices=["auto","cpu","cuda"])
 		subparser.add_argument("--jobs",type=int)
 		subparser.add_argument("--threads",type=int)
 		subparser.set_defaults(func=self)
 
-	option_defaults=collections.OrderedDict([("questions",None),("hidden",256),("layers",3),("dur_hidden",256),("dur_layers",2),("dtype","int8"),("epochs",60),("variances","predicted"),("tempo","even"),("device","auto"),("jobs",0),("threads",0)])
+	option_defaults=collections.OrderedDict([("questions",None),("hidden",256),("layers",3),("dur_hidden",256),("dur_layers",2),("dtype","int8"),("epochs",60),("variances","predicted"),("tempo","even"),("vowels","voiced"),("device","auto"),("jobs",0),("threads",0)])
 
 	def get_options(self,args=None):
 		opts={}
@@ -1828,7 +1829,8 @@ class dnn_trainer(task):
 		if stage in ["all","train"]:
 			targs=train_dnn.default_train_args(data=prepared,out=os.path.join(self.workdir,"dnn.data"),
 				hidden=int(opts["hidden"]),layers=int(opts["layers"]),dur_hidden=int(opts["dur_hidden"]),dur_layers=int(opts["dur_layers"]),
-				dtype=opts["dtype"],epochs=int(opts["epochs"]),variances=opts["variances"],tempo=opts["tempo"],device=opts["device"],threads=int(opts["threads"]))
+				dtype=opts["dtype"],epochs=int(opts["epochs"]),variances=opts["variances"],tempo=opts["tempo"],vowels=opts["vowels"],
+				phonemes=os.path.join(langdir,self.settings["language"],"phonemes.xml"),device=opts["device"],threads=int(opts["threads"]))
 			train_dnn.train(targs)
 			with open(self.config_path(),"w") as f:
 				json.dump(self.get_config_state(),f,indent=0)

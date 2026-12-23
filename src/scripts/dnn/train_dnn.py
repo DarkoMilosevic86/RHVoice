@@ -326,9 +326,40 @@ def split_utterances(n_utts, valid_every):
 
 
 # Increase when the same data would give a different model: export-voice then trains again.
-TRAINER_VERSION = 2
+TRAINER_VERSION = 3
 
 PAUSE_NAMES = ("pau", "sil")
+
+
+def read_vowels(path):
+    """Names of the vowels in phonemes.xml (vc="+")."""
+    import xml.etree.ElementTree as xml
+    return {e.get("name") for e in xml.parse(path).iterfind("phoneme") if e.get("vc") == "+"}
+
+
+def keep_vowels_voiced(data, vowels, layout):
+    """Speakers often whisper the ends of sentences, and the network learns to do the same.
+    Teach it that vowels are voiced: the voicing target of their unvoiced states is changed,
+    and their aperiodicity (noise) is not learned. Their lf0 is not known and was never
+    learned; the network generalizes it from the voiced states. Changes data in place."""
+    meta = data["meta"]
+    if "name" not in meta["field_names"]:
+        print("WARNING: no phoneme name in the labels, the voicing of vowels is left as recorded")
+        return
+    c = meta["field_names"].index("name")
+    is_vowel = []
+    for lab in data["distinct"]:
+        v = rd.split_label(str(lab), meta["leading"], meta["suffixes"])
+        is_vowel.append(v is not None and v[c] in vowels)
+    is_vowel = np.array(is_vowel, dtype=bool)[data["phone_feat"]]
+    for k in range(len(meta["msd_streams"])):
+        whispered = is_vowel[:, None] & (data["voiced"][:, :, k] < 0.5)
+        data["voiced"][:, :, k][whispered] = 1.0
+        for s, (lo, hi) in zip(meta["streams"], layout):
+            if s["name"].upper() == "BAP":
+                data["valid"][:, :, lo:hi] &= ~whispered[:, :, None]
+        print("Vowels: %d phones; %.1f %% of their states were unvoiced and are learned as voiced"
+              % (is_vowel.sum(), 100.0 * whispered.sum() / max(1, is_vowel.sum() * whispered.shape[1])))
 
 
 def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
@@ -533,6 +564,11 @@ def train(args):
         o += n
     D = o
     nmsd = len(msd_streams)
+    if args.vowels == "voiced":
+        if args.phonemes:
+            keep_vowels_voiced(data, read_vowels(args.phonemes), layout)
+        else:
+            print("WARNING: --phonemes is not set, the voicing of vowels is left as recorded")
     predict_var = args.variances == "predicted"
     if predict_var and "wvar" not in data:
         print("WARNING: %s was made by an older version of prepare (no per-state variances);"
@@ -814,6 +850,10 @@ def make_parser():
                    help="even: remove the differences of speaking rate between the utterances and "
                         "keep long pauses from dominating the training of durations; "
                         "original: learn the durations as recorded")
+    p.add_argument("--vowels", choices=["voiced", "original"], default="voiced",
+                   help="voiced: vowels whispered by the speaker are learned as voiced (needs --phonemes); "
+                        "original: as recorded")
+    p.add_argument("--phonemes", help="phonemes.xml of the language")
     p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
     p.add_argument("--eval-phones", type=int, default=5000)
     p.add_argument("--seed", type=int, default=1)
