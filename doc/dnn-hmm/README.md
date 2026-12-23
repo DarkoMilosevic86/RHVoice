@@ -295,7 +295,7 @@ Kvalitet zvuka:
       pri treningu, posebna težina za kraj fraze
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
 - [x] Neujednačena brzina (Marija-beta): `dnn_tempo` = `even` (podrazumevano, 2026-12-23) —
-      **čeka slušni test na pravom glasu**. Detalji ispod („Tempo“).
+      na Mariji-beta slušno u redu, ali merenje ne pokazuje jasan dobitak. Detalji ispod („Tempo“).
 - [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
 
 Šapat na kraju rečenice (`dnn_vowels`, 2026-12-23):
@@ -305,7 +305,9 @@ Kvalitet zvuka:
 * Nije uzrok: donja granica f0 od 100 Hz (≈ 1 % rečenica), niti prag `voicing` u
   `voice.params` (0.5–0.1 skoro bez razlike).
 * `voiced`: bezvučna stanja samoglasnika (`vc="+"` u `phonemes.xml`) uče se kao zvučna, a
-  njihov `bap` (šum) se ne uči. Suglasnici su nepromenjeni. **Čeka slušni test.**
+  njihov `bap` (šum) se ne uči. Suglasnici su nepromenjeni.
+* Rezultat (Marija-beta, ponovo treniran samo DNN, 2026-12-23): šaptavih krajeva 4 → 0 od 35,
+  zvučni deo 72 → 79 %, visina na kraju nepromenjena (0,75 proseka; snimci 0,73). Slušni test: u redu.
 * `original`: kao na snimcima.
 
 Tempo (`dnn_tempo`):
@@ -317,6 +319,8 @@ Tempo (`dnn_tempo`):
 * Sintetički test (3 skupa, 900 rečenica, tempo ±12 %), greška prema pravom prosečnom
   trajanju: 8,6 → 7,1 ms, 7,8 → 6,1 ms, 7,7 → 6,7 ms; prosečna pauza ostaje u okviru
   ≈ 10 % snimljene. Dobitak na pravom glasu tek treba proveriti.
+* Marija-beta (2026-12-23): `tempo_spread_percent` je 4,6 % (snimci 3,6 %), dakle mreža tempo i dalje
+  menja od rečenice do rečenice, verovatno prema osobinama same rečenice; pauze 562 ms (snimci 664 ms).
 * Novo u `dnn.report.json`: `dur_rmse_ms_per_speech_phone` (bez pauza), `pause_mean_ms`,
   `tempo_spread_percent` (razlike u brzini između rečenica: mreža i `_recorded` snimci).
 
