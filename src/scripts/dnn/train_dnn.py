@@ -326,7 +326,7 @@ def split_utterances(n_utts, valid_every):
 
 
 # Increase when the same data would give a different model: export-voice then trains again.
-TRAINER_VERSION = 3
+TRAINER_VERSION = 4
 
 PAUSE_NAMES = ("pau", "sil")
 
@@ -360,6 +360,54 @@ def keep_vowels_voiced(data, vowels, layout):
                 data["valid"][:, :, lo:hi] &= ~whispered[:, :, None]
         print("Vowels: %d phones; %.1f %% of their states were unvoiced and are learned as voiced"
               % (is_vowel.sum(), 100.0 * whispered.sum() / max(1, is_vowel.sum() * whispered.shape[1])))
+
+
+def phrase_final_phones(data):
+    """True for the phones of the last syllable of a phrase."""
+    meta = data["meta"]
+    if "syl_pos_in_phrase_bw" not in meta["field_names"]:
+        return np.zeros(len(data["phone_feat"]), dtype=bool)
+    c = meta["field_names"].index("syl_pos_in_phrase_bw")
+    final = []
+    for lab in data["distinct"]:
+        v = rd.split_label(str(lab), meta["leading"], meta["suffixes"])
+        final.append(v is not None and v[c] == "1")
+    return np.array(final, dtype=bool)[data["phone_feat"]]
+
+
+def continuous_lf0(data, lo, n_static, is_speech, final, fill_weight, final_weight):
+    """Targets of the log f0 for training: a continuous contour within every phrase.
+
+    The states without f0 get values interpolated in time between the voiced states around
+    them, never across a pause; their deltas are not learned. Returns (mean, weight) for the
+    static values: the weight is 1 for recorded f0, fill_weight for interpolated f0 and 0
+    where nothing is learned, multiplied by final_weight in the last syllable of a phrase."""
+    dur = data["dur"].astype(np.float64)
+    P, S = dur.shape
+    valid = data["valid"][:, :, lo:lo + n_static]
+    mean = data["mean"][:, :, lo:lo + n_static].copy()
+    weight = valid.astype(np.float32)
+    ends = np.cumsum(dur.reshape(-1))
+    centres = (ends - dur.reshape(-1) / 2).reshape(P, S)
+    # a phrase ends at a pause or at the end of the utterance
+    utt = data["phone_utt"]
+    cut = np.ones(P, dtype=bool)
+    cut[1:] = (utt[1:] != utt[:-1]) | (is_speech[1:] != is_speech[:-1])
+    starts = np.nonzero(cut)[0]
+    for a, b in zip(starts, np.append(starts[1:], P)):
+        if not is_speech[a]:
+            continue
+        t = centres[a:b].reshape(-1)
+        for j in range(n_static):
+            ok = valid[a:b, :, j].reshape(-1)
+            if not ok.any() or ok.all():
+                continue
+            m = mean[a:b, :, j].reshape(-1)
+            m = np.where(ok, m, np.interp(t, t[ok], m[ok]))
+            mean[a:b, :, j] = m.reshape(b - a, S)
+            weight[a:b, :, j] = np.where(ok, 1.0, fill_weight).reshape(b - a, S)
+    weight[final] *= final_weight
+    return mean, weight
 
 
 def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
@@ -521,7 +569,16 @@ def evaluate(model, data, idx, layout, msd_streams, frame_ms, mgc_stream=0):
             res["mgc_state_mcd_db"] = float((10.0 / math.log(10)) * np.mean(np.sqrt(2 * per[ok])))
         elif meta["streams"][si]["is_msd"]:
             ok = v[:, :, 0]
-            res["lf0_rmse_cents"] = float(np.sqrt(np.mean(e[:, :, 0][ok] ** 2)) * 1200 / math.log(2))
+            cents = e[:, :, 0] * 1200 / math.log(2)
+            res["lf0_rmse_cents"] = float(np.sqrt(np.mean(cents[ok] ** 2)))
+            # The median is not affected by errors of the f0 extraction (octave jumps).
+            res["lf0_median_abs_cents"] = float(np.median(np.abs(cents[ok])))
+            if "phrase_final" in data:
+                fin = ok & data["phrase_final"][idx][:, None]
+                if fin.any():
+                    res["lf0_rmse_cents_phrase_end"] = float(np.sqrt(np.mean(cents[fin] ** 2)))
+                    # above 0: the voice is higher than the recordings
+                    res["lf0_bias_cents_phrase_end"] = float(np.mean(cents[fin]))
         else:
             res["%s_rmse" % name.lower()] = float(np.sqrt(np.mean(e[v] ** 2)))
     offs, _ = model.msd_offsets()
@@ -665,6 +722,33 @@ def train(args):
     valid_t = torch.from_numpy(valid).to(dev)
     voiced_t = torch.from_numpy(voiced).to(dev)
     eye = torch.eye(S, device=dev)
+    data["phrase_final"] = phrase_final_phones(data)
+    smooth_lf0 = args.lf0 == "smooth" and nmsd > 0
+    print("Tone (lf0): " + args.lf0)
+    if smooth_lf0:
+        # The error of lf0 gets its own weight: among all the coefficients of the spectrum
+        # its few values would hardly influence the network.
+        lf0_cols = np.zeros(D, dtype=bool)
+        lf0_target = mean.copy()
+        lf0_w = valid.astype(np.float32)
+        for si in msd_streams:
+            lo, hi = layout[si]
+            n_static = streams[si]["vector_length"]
+            lf0_cols[lo:hi] = True
+            lf0_w[data["phrase_final"], :, lo:hi] *= args.lf0_final_weight
+            m, w = continuous_lf0(data, lo, n_static, is_speech, data["phrase_final"],
+                                  args.lf0_fill_weight, args.lf0_final_weight)
+            lf0_target[:, :, lo:lo + n_static] = m
+            lf0_w[:, :, lo:lo + n_static] = w
+            filled = (w > 0) & ~valid[:, :, lo:lo + n_static]
+            print("  interpolated: %.1f %% of the states of speech; phrase ends: %.1f %% of phones"
+                  % (100 * filled[is_speech].mean(), 100 * data["phrase_final"].mean()))
+        lf0_target = ((lf0_target - o_mean) / o_std)[:, :, lf0_cols].astype(np.float32)
+        lf0_y_t = torch.from_numpy(lf0_target).to(dev)
+        lf0_w_t = torch.from_numpy(lf0_w[:, :, lf0_cols]).to(dev)
+        lf0_cols_t = torch.from_numpy(np.nonzero(lf0_cols)[0]).to(dev)
+        other_t = torch.from_numpy((~lf0_cols).astype(np.float32)).to(dev)
+        del lf0_target, lf0_w
     if predict_var:
         # Targets in the normalized space of the means: variance / o_std^2.
         wvar_t = torch.from_numpy((data["wvar"] / (o_std.astype(np.float64) ** 2)).astype(np.float32)).to(dev)
@@ -676,18 +760,26 @@ def train(args):
         pairs_ph = (tr_pt if training else va_pt)[idx // S]
         st = idx % S
         x = torch.cat([inputs(pairs_ph), eye[st]], dim=1)
+        target = {"mean": mean_n[pairs_ph, st], "valid": valid_t[pairs_ph, st], "voiced": voiced_t[pairs_ph, st]}
         if predict_var:
-            return x, (mean_n[pairs_ph, st], valid_t[pairs_ph, st], voiced_t[pairs_ph, st],
-                       wvar_t[pairs_ph, st], nfr_t[pairs_ph, st])
-        return x, (mean_n[pairs_ph, st], valid_t[pairs_ph, st], voiced_t[pairs_ph, st])
+            target["wvar"], target["nfr"] = wvar_t[pairs_ph, st], nfr_t[pairs_ph, st]
+        if smooth_lf0:
+            target["lf0"], target["lf0_w"] = lf0_y_t[pairs_ph, st], lf0_w_t[pairs_ph, st]
+        return x, target
 
     bce = torch.nn.BCEWithLogitsLoss()
 
     def ac_loss(out, target):
-        y, m, vf = target[:3]
-        mf = m.float()
+        y, vf = target["mean"], target["voiced"]
+        mf = target["valid"].float()
         mu = out[:, :D]
-        l = (((mu - y) ** 2) * mf).sum() / mf.sum().clamp(min=1)
+        mw = mf * other_t if smooth_lf0 else mf
+        l = (((mu - y) ** 2) * mw).sum() / mw.sum().clamp(min=1)
+        if smooth_lf0:
+            # Huber: quadratic near the target, linear for large errors, which are mostly
+            # errors of the f0 extraction. Twice the usual one, to match the squared error.
+            e = torch.nn.functional.smooth_l1_loss(mu[:, lf0_cols_t], target["lf0"], reduction="none")
+            l = l + args.lf0_weight * 2 * (e * target["lf0_w"]).sum() / target["lf0_w"].sum().clamp(min=1)
         if nmsd:
             l = l + args.vuv_weight * bce(out[:, D:D + nmsd], vf)
         if predict_var:
@@ -695,7 +787,7 @@ def train(args):
             # with the mean held fixed: the variance covers the spread of the frames
             # around their own mean and the error of the predicted mean, as the
             # variance of a leaf of an HTS tree does. Weighted by the number of frames.
-            wv, n = target[3], target[4]
+            wv, n = target["wvar"], target["nfr"]
             lv = out[:, D + nmsd:].clamp(min=log_floor, max=20.0)
             err = wv + (y - mu.detach()) ** 2
             w = n * mf
@@ -717,7 +809,8 @@ def train(args):
         with torch.no_grad():
             for i in range(0, len(va_p) * S, 4096):
                 idx = np.arange(i, min(len(va_p) * S, i + 4096))
-                x, (y, m, vf, wv, n) = ac_batch(idx, False)
+                x, target = ac_batch(idx, False)
+                y, m, wv, n = target["mean"], target["valid"], target["wvar"], target["nfr"]
                 out = ac_net(x)
                 lv = out[:, D + nmsd:].clamp(min=log_floor, max=20.0)
                 w = (n * m.float()).double()
@@ -771,7 +864,7 @@ def train(args):
 
     eval_idx = va_p[:args.eval_phones] if args.eval_phones else va_p
     report = {"valid_phones": int(len(eval_idx)), "weights": args.dtype,
-              "variances": "predicted" if predict_var else "fixed"}
+              "variances": "predicted" if predict_var else "fixed", "lf0": args.lf0}
     report["exported"] = evaluate(model, data, eval_idx, layout, msd_streams, meta["frame_ms"])
     if wt != rd.W_F32:
         report["float32"] = evaluate(export(rd.W_F32), data, eval_idx, layout, msd_streams, meta["frame_ms"])
@@ -807,6 +900,10 @@ def baseline(data, tr_p, idx, layout, msd_streams, meta):
     e = mean[idx][:, :, lo + 1:lo + n] - m[None, :, 1:]
     ok = valid[idx][:, :, lo + 1:lo + n].all(-1)
     res["mgc_state_mcd_db"] = float((10.0 / math.log(10)) * np.mean(np.sqrt(2 * (e ** 2).sum(-1)[ok])))
+    for si in msd_streams:
+        lo = layout[si][0]
+        e = mean[idx][:, :, lo] - tm[:, :, lo][tv[:, :, lo]].mean()
+        res["lf0_rmse_cents"] = float(np.sqrt(np.mean(e[valid[idx][:, :, lo]] ** 2)) * 1200 / math.log(2))
     return res
 
 
@@ -853,6 +950,13 @@ def make_parser():
     p.add_argument("--vowels", choices=["voiced", "original"], default="voiced",
                    help="voiced: vowels whispered by the speaker are learned as voiced (needs --phonemes); "
                         "original: as recorded")
+    p.add_argument("--lf0", choices=["smooth", "original"], default="smooth",
+                   help="smooth: learn a continuous f0 contour, with its own weight in the training; "
+                        "original: f0 of voiced states only, weighted as any other coefficient")
+    p.add_argument("--lf0-weight", type=float, default=0.1, help="weight of the f0 loss (smooth)")
+    p.add_argument("--lf0-fill-weight", type=float, default=0.3, help="weight of interpolated f0 (smooth)")
+    p.add_argument("--lf0-final-weight", type=float, default=2.0,
+                   help="weight of f0 in the last syllable of a phrase (smooth)")
     p.add_argument("--phonemes", help="phonemes.xml of the language")
     p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
     p.add_argument("--eval-phones", type=int, default=5000)

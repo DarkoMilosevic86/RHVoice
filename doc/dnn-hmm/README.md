@@ -291,8 +291,8 @@ Kvalitet zvuka:
 - [x] Varijanse koje predviđa mreža (format v2, 2026-12-22) — kandidat za metalni zvuk;
       na Mariji-beta nema metalnog zvuka (2026-12-23). Engine i dalje čita v1 (Kvetoslavin v1
       `dnn.data` daje bit-identičan zvuk kao pre). Detalji ispod („Varijanse“).
-- [ ] lf0: bolje modelovanje tona (dizanje glasa) — interpolirani lf0 kroz bezvučne delove
-      pri treningu, posebna težina za kraj fraze
+- [x] lf0: bolje modelovanje tona (dizanje glasa), `dnn_lf0` = `smooth` (podrazumevano, 2026-12-23) —
+      **čeka trening i slušni test na pravom glasu**. Detalji ispod („Ton“).
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
 - [x] Neujednačena brzina (Marija-beta): `dnn_tempo` = `even` (podrazumevano, 2026-12-23) —
       na Mariji-beta slušno u redu, ali merenje ne pokazuje jasan dobitak. Detalji ispod („Tempo“).
@@ -309,6 +309,21 @@ Kvalitet zvuka:
 * Rezultat (Marija-beta, ponovo treniran samo DNN, 2026-12-23): šaptavih krajeva 4 → 0 od 35,
   zvučni deo 72 → 79 %, visina na kraju nepromenjena (0,75 proseka; snimci 0,73). Slušni test: u redu.
 * `original`: kao na snimcima.
+
+Ton (`dnn_lf0`):
+* `smooth`: mreža uči neprekidnu krivu tona. Stanja bez f0 dobijaju vrednost interpoliranu
+  između susednih zvučnih stanja iste fraze (nikad preko pauze), sa težinom 0,3; poslednji
+  slog fraze ima duplu težinu; velike greške (oktavni skokovi u f0) utiču slabije (Huber).
+* lf0 ima svoju težinu u treningu (`--lf0-weight` 0.1). Ranije je bio samo 3 od 117 vrednosti
+  u zajedničkoj grešci, pa je na učenje uticao vrlo malo.
+* `original`: kao pre ove izmene (bit-identičan `dnn.data`).
+* Menja se samo faza `train`; format i engine su isti.
+* Sintetički test (poznata prava intonacija; 2 skupa, 3 poređenja, 8–10 epoha), greška tona na
+  kraju fraze: 70 → 38, 107 → 50, 95 → 29 centi. Ukupna greška: 46 → 49, 78 → 48, 62 → 51 centi.
+  Greška spektra: 4,72 → 4,91, 4,90 → 4,87, 4,88 → 4,92 dB. Dobitak na pravom glasu tek treba proveriti.
+* Novo u `dnn.report.json`: `lf0_median_abs_cents` (ne zavisi od grešaka u izdvajanju f0),
+  `lf0_rmse_cents_phrase_end`, `lf0_bias_cents_phrase_end` (iznad 0: glas je na kraju fraze viši
+  nego na snimcima) i `lf0_rmse_cents` za trivijalni prediktor.
 
 Tempo (`dnn_tempo`):
 * `even`: izmeri se brzina svake rečenice (bez pauza, u odnosu na prosek istog fonema na
@@ -491,6 +506,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 "dnn_variances": "predicted",
 "dnn_tempo": "even",
 "dnn_vowels": "voiced",
+"dnn_lf0": "smooth",
 "dnn_device": "auto",
 "dnn_jobs": 0,
 "dnn_threads": 0,
@@ -500,6 +516,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 `dnn_variances`: `predicted` = mreža predviđa varijanse (v2), `fixed` = stari način (v1);
 `dnn_tempo`: `even` = ujednačen tempo, `original` = kao na snimcima;
 `dnn_vowels`: `voiced` = samoglasnici se uče kao zvučni, `original` = kao na snimcima;
+`dnn_lf0`: `smooth` = neprekidna kriva tona, `original` = stari način;
 `dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
 imaju prednost nad `training.cfg`.
 
