@@ -292,7 +292,7 @@ Kvalitet zvuka:
       na Mariji-beta nema metalnog zvuka (2026-12-23). Engine i dalje čita v1 (Kvetoslavin v1
       `dnn.data` daje bit-identičan zvuk kao pre). Detalji ispod („Varijanse“).
 - [x] lf0: bolje modelovanje tona (dizanje glasa), `dnn_lf0` = `smooth` (podrazumevano, 2026-12-23) —
-      **čeka trening i slušni test na pravom glasu**. Detalji ispod („Ton“).
+      na Mariji-beta (24 kHz) življa intonacija, slušno bolje. Detalji ispod („Ton“).
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
 - [x] Neujednačena brzina (Marija-beta): `dnn_tempo` = `even` (podrazumevano, 2026-12-23) —
       na Mariji-beta slušno u redu, ali merenje ne pokazuje jasan dobitak. Detalji ispod („Tempo“).
@@ -320,7 +320,19 @@ Ton (`dnn_lf0`):
 * Menja se samo faza `train`; format i engine su isti.
 * Sintetički test (poznata prava intonacija; 2 skupa, 3 poređenja, 8–10 epoha), greška tona na
   kraju fraze: 70 → 38, 107 → 50, 95 → 29 centi. Ukupna greška: 46 → 49, 78 → 48, 62 → 51 centi.
-  Greška spektra: 4,72 → 4,91, 4,90 → 4,87, 4,88 → 4,92 dB. Dobitak na pravom glasu tek treba proveriti.
+  Greška spektra: 4,72 → 4,91, 4,90 → 4,87, 4,88 → 4,92 dB.
+* Marija-beta, 24 kHz (2026-12-23), slušni test: bolje. Greška po stanju je skoro ista (265,3 → 264,6 centi;
+  trivijalni prediktor 314,8), spektar takođe (4,08 dB). Razlika se vidi u zvuku, na 35 rečenica
+  (uglavnom iz trening skupa), u centima:
+
+  | | pre | `smooth` | snimci |
+  |---|---|---|---|
+  | promenljivost tona u rečenici | 217 | 253 | 359 |
+  | najviši delovi rečenice iznad sredine | 322 | 443 | 735 |
+  | ton na samom kraju | −457 | −494 | −477 |
+  | šaptavi krajevi | 0 | 0 | 9 |
+
+  Najviši delovi su bliži snimku u 34 od 35 rečenica. Intonacija je i dalje ravnija nego na snimcima.
 * Novo u `dnn.report.json`: `lf0_median_abs_cents` (ne zavisi od grešaka u izdvajanju f0),
   `lf0_rmse_cents_phrase_end`, `lf0_bias_cents_phrase_end` (iznad 0: glas je na kraju fraze viši
   nego na snimcima) i `lf0_rmse_cents` za trivijalni prediktor.
