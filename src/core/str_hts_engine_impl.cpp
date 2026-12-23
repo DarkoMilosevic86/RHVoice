@@ -120,6 +120,10 @@ namespace RHVoice
 	maybe_patch_model(&(engine->ms.duration[0]), path::join(model_path, "dur.patch"));
 	maybe_patch_model(&(engine->ms.stream[0][1]), path::join(model_path, "lf0.patch"));
 	maybe_load_dnn();
+	// a DNN model has its own correction, made when it was trained
+	vocoder.set_clarity(engine.get(), dnn_runtime?0.0:static_cast<double>(clarity), beta);
+	if(dnn_runtime || clarity>0)
+	  vocoder.set_stability_check(engine.get(), beta);
   }
 
   void str_hts_engine_impl::maybe_load_dnn()

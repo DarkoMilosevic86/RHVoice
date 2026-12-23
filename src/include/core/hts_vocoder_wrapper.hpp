@@ -35,12 +35,20 @@ namespace RHVoice
     ~hts_vocoder_wrapper();
     void init(_HTS_Engine*, pitch::editor*, double);
     void clear();
+    // Restores a part of the movement of the spectrum lost by the averaging in the decision
+    // trees (muffled voice): the distance of every coefficient from its mean is multiplied.
+    // amount: 0 (off, the output is not changed) .. 1. Kept by clear().
+    void set_clarity(_HTS_Engine* e, double amount, double beta);
+    // Keeps the synthesis filter stable, see correct_spectrum. Off by default. Kept by clear().
+    void set_stability_check(_HTS_Engine* e, double beta);
     void synth(std::size_t i, std::size_t n);
     void finish();
 
   private:
 
     void do_synth();
+    void correct_spectrum(std::vector<double>& spec) const;
+    double filter_exponent(const std::vector<double>& spec) const;
 
     struct frame_t
     {
@@ -56,6 +64,10 @@ namespace RHVoice
     std::size_t count{0};
     std::queue<frame_t> fq;
     double pitch_shift{0};
+    std::vector<double> spec_mean, spec_gain;
+    double spec_shift{0};
+    std::vector<double> check_cos, check_sin; // points x coefficients; empty: no check
+    double check_alpha{0}, check_beta{0};
   };
 }
 #endif

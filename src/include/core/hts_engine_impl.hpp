@@ -136,6 +136,7 @@ namespace RHVoice
     numeric_property<double> gain;
     numeric_property<double> native_rate;
     numeric_property<double> voicing;
+    numeric_property<double> clarity;
     quality_t quality;
     numeric_property<unsigned int> int_key;
     numeric_property<double> emph_shift;
