@@ -1700,12 +1700,15 @@ class dnn_trainer(task):
 		subparser.add_argument("--tempo",choices=["even","original"])
 		subparser.add_argument("--vowels",choices=["voiced","original"])
 		subparser.add_argument("--lf0",choices=["smooth","original"])
+		subparser.add_argument("--lf0-level",choices=["even","original"])
+		subparser.add_argument("--variation",type=float)
+		subparser.add_argument("--lf0-variation",type=float)
 		subparser.add_argument("--device",choices=["auto","cpu","cuda"])
 		subparser.add_argument("--jobs",type=int)
 		subparser.add_argument("--threads",type=int)
 		subparser.set_defaults(func=self)
 
-	option_defaults=collections.OrderedDict([("questions",None),("hidden",256),("layers",3),("dur_hidden",256),("dur_layers",2),("dtype","int8"),("epochs",60),("variances","predicted"),("tempo","even"),("vowels","voiced"),("lf0","smooth"),("device","auto"),("jobs",0),("threads",0)])
+	option_defaults=collections.OrderedDict([("questions",None),("hidden",256),("layers",3),("dur_hidden",256),("dur_layers",2),("dtype","int8"),("epochs",60),("variances","predicted"),("tempo","even"),("vowels","voiced"),("lf0","smooth"),("lf0_level","even"),("variation",1.0),("lf0_variation",0.3),("device","auto"),("jobs",0),("threads",0)])
 
 	def get_options(self,args=None):
 		opts={}
@@ -1723,7 +1726,19 @@ class dnn_trainer(task):
 		import train_dnn
 		state={k:str(v) for k,v in self.get_options().items() if k not in ["device","jobs","threads"]}
 		state["trainer_version"]=str(train_dnn.TRAINER_VERSION)
+		state["beta"]=str(self.get_beta())
 		return state
+
+	def get_beta(self):
+		# The postfilter of the exported voice: --variation must take it into account.
+		path=os.path.join(self.settings.get("outdir",""),self.settings["speaker"].lower(),"voice.params")
+		if os.path.isfile(path):
+			with open(path,"r") as f:
+				for line in f:
+					key,sep,value=line.partition("=")
+					if sep and key.strip()=="beta":
+						return float(value)
+		return 0.4
 
 	def config_path(self):
 		return os.path.join("dnn",self.version_name,"dnn.config.json")
@@ -1831,6 +1846,7 @@ class dnn_trainer(task):
 			targs=train_dnn.default_train_args(data=prepared,out=os.path.join(self.workdir,"dnn.data"),
 				hidden=int(opts["hidden"]),layers=int(opts["layers"]),dur_hidden=int(opts["dur_hidden"]),dur_layers=int(opts["dur_layers"]),
 				dtype=opts["dtype"],epochs=int(opts["epochs"]),variances=opts["variances"],tempo=opts["tempo"],vowels=opts["vowels"],lf0=opts["lf0"],
+				lf0_level=opts["lf0_level"],variation=float(opts["variation"]),lf0_variation=float(opts["lf0_variation"]),beta=self.get_beta(),
 				phonemes=os.path.join(langdir,self.settings["language"],"phonemes.xml"),device=opts["device"],threads=int(opts["threads"]))
 			train_dnn.train(targs)
 			with open(self.config_path(),"w") as f:

@@ -326,7 +326,7 @@ def split_utterances(n_utts, valid_every):
 
 
 # Increase when the same data would give a different model: export-voice then trains again.
-TRAINER_VERSION = 4
+TRAINER_VERSION = 5
 
 PAUSE_NAMES = ("pau", "sil")
 
@@ -410,14 +410,8 @@ def continuous_lf0(data, lo, n_static, is_speech, final, fill_weight, final_weig
     return mean, weight
 
 
-def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
-    """Speaking rate of every utterance, pauses excluded.
-
-    The expected duration of a phone is the average one of the same phoneme in the
-    same position (distance from the end of the phrase, stress). The rate of an
-    utterance compares its phones with the expected ones; short utterances are pulled
-    towards 1, because a few phones say little about the rate.
-    Returns (is_speech, expected, rate), one value per phone; durations are in frames."""
+def context_keys(data):
+    """(phoneme, distance from the end of the phrase, stress) of every distinct label."""
     meta = data["meta"]
     names = meta["field_names"]
     cols = [names.index(n) if n in names else -1 for n in ("name", "syl_pos_in_phrase_bw", "syl_stress")]
@@ -429,6 +423,52 @@ def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
             continue
         name, pos, stress = [v[c] if c >= 0 else "" for c in cols]
         keys.append((name, pos if pos in ("1", "2") else "", stress))
+    return keys
+
+
+def group_means(groups, phone_feat, values, use):
+    """Mean of the values of the phones in use, by the group of their label; returns the
+    mean and the number of phones in the group, for every phone."""
+    ids = {g: i for i, g in enumerate(sorted(set(groups)))}
+    g = np.array([ids[x] for x in groups])[phone_feat]
+    n = np.bincount(g[use], minlength=len(ids))
+    t = np.bincount(g[use], weights=values[use], minlength=len(ids))
+    return (t / np.maximum(n, 1))[g], n[g]
+
+
+def lf0_levels(data, lo, tr_p, min_count=20, prior=10.0):
+    """How much higher or lower than usual every utterance was read, in log f0.
+
+    A phone is compared with the average of the same phoneme in the same position, so that
+    the contents of the utterance do not matter; short utterances are pulled towards 0."""
+    phone_feat, phone_utt = data["phone_feat"], data["phone_utt"]
+    ok = data["valid"][:, :, lo]
+    n = ok.sum(1)
+    value = np.where(ok, data["mean"][:, :, lo], 0).sum(1, dtype=np.float64) / np.maximum(n, 1)
+    use = tr_p[n[tr_p] > 0]
+    keys = context_keys(data)
+    expected = np.full(len(value), value[use].mean() if len(use) else 0.0)
+    for groups in ([k[0] for k in keys], keys):
+        m, count = group_means(groups, phone_feat, value, use)
+        expected = np.where(count >= min_count, m, expected)
+    voiced = n > 0
+    n_utts = len(data["utt_names"])
+    u = phone_utt[voiced]
+    # errors of the f0 extraction must not shift the whole utterance
+    e = np.clip(value - expected, -0.4, 0.4)[voiced]
+    level = np.bincount(u, weights=e, minlength=n_utts) / (np.bincount(u, minlength=n_utts) + prior)
+    return level - level[phone_utt[use]].mean() if len(use) else level
+
+
+def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
+    """Speaking rate of every utterance, pauses excluded.
+
+    The expected duration of a phone is the average one of the same phoneme in the
+    same position (distance from the end of the phrase, stress). The rate of an
+    utterance compares its phones with the expected ones; short utterances are pulled
+    towards 1, because a few phones say little about the rate.
+    Returns (is_speech, expected, rate), one value per phone; durations are in frames."""
+    keys = context_keys(data)
     speech_label = np.array([k[0] not in PAUSE_NAMES for k in keys])
     phone_feat, phone_utt = data["phone_feat"], data["phone_utt"]
     is_speech = speech_label[phone_feat]
@@ -437,16 +477,9 @@ def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
     if not len(train_speech):
         raise SystemExit("No speech phones in the training data")
 
-    def group_means(groups):
-        ids = {g: i for i, g in enumerate(sorted(set(groups)))}
-        g = np.array([ids[x] for x in groups])[phone_feat]
-        n = np.bincount(g[train_speech], minlength=len(ids))
-        t = np.bincount(g[train_speech], weights=total[train_speech], minlength=len(ids))
-        return (t / np.maximum(n, 1))[g], n[g]
-
     expected = np.full(len(total), total[train_speech].mean())
     for groups in ([k[0] for k in keys], keys):
-        m, n = group_means(groups)
+        m, n = group_means(groups, phone_feat, total, train_speech)
         expected = np.where(n >= min_count, m, expected)
     n_utts = len(data["utt_names"])
     u = phone_utt[is_speech]
@@ -466,6 +499,15 @@ def tempo_spread(total, expected, utt, min_phones=20):
         return None
     r = np.bincount(utt, weights=total)[ok] / np.bincount(utt, weights=expected)[ok]
     return float(np.std(np.log(np.maximum(r, 1e-3))) * 100)
+
+
+def loudness_change(before, after, points=64):
+    """Change of the loudness (natural log of the amplitude) between two sets of mel-cepstra,
+    one per row. The frequency axis is the warped one, which is close enough."""
+    w = (np.arange(points) + 0.5) * np.pi / points
+    basis = np.cos(np.outer(np.arange(before.shape[1]), w))
+    power = [np.exp(2 * np.minimum(c.astype(np.float64) @ basis, 20)).mean() for c in (before, after)]
+    return float(0.5 * np.log(power[1] / power[0]))
 
 
 def build_torch_net(torch, n_in, hidden, layers, n_out, dropout):
@@ -573,6 +615,10 @@ def evaluate(model, data, idx, layout, msd_streams, frame_ms, mgc_stream=0):
             res["lf0_rmse_cents"] = float(np.sqrt(np.mean(cents[ok] ** 2)))
             # The median is not affected by errors of the f0 extraction (octave jumps).
             res["lf0_median_abs_cents"] = float(np.median(np.abs(cents[ok])))
+            if "lf0_level" in data:
+                # the error that remains when the pitch of the utterance is not counted
+                lv = cents + (data["lf0_level"][data["phone_utt"][idx]] * 1200 / math.log(2))[:, None]
+                res["lf0_rmse_cents_even"] = float(np.sqrt(np.mean(lv[ok] ** 2)))
             if "phrase_final" in data:
                 fin = ok & data["phrase_final"][idx][:, None]
                 if fin.any():
@@ -699,13 +745,33 @@ def train(args):
 
     dur_net = build_torch_net(torch, NF, args.dur_hidden, args.dur_layers, S, args.dropout).to(dev)
 
+    # the length of the whole phone is what is heard, not how it is divided into states
+    d_std_t = torch.from_numpy(np.asarray(d_std, np.float32)).to(dev)
+    tot_std = float(np.sqrt((np.asarray(d_std, np.float64) ** 2).sum()))
+
     def dur_loss(out, target):
-        return (target[1] * (out - target[0]) ** 2).mean()
+        e = out - target[0]
+        l = (target[1] * e ** 2).mean()
+        if args.dur_phone_weight:
+            t = (e * d_std_t).sum(1) / tot_std
+            l = l + args.dur_phone_weight * (target[1].mean(1) * t ** 2).mean()
+        return l
 
     fit(torch, dur_net, dur_batch, len(tr_p), len(va_p), dur_loss, args, "duration")
 
     # ---- acoustics
     mean, valid, voiced = data["mean"], data["valid"], data["voiced"]
+    if args.lf0_level == "even":
+        # Learn the average pitch of the speaker: the network cannot know from the text that
+        # an utterance was read higher or lower than the others, and would average them.
+        mean = mean.copy()
+        for si in msd_streams:
+            lo = layout[si][0]
+            level = lf0_levels(data, lo, tr_p)
+            print("Pitch of the utterances: spread %.0f cents, range %.0f .. %.0f; made even"
+                  % tuple(1200 / math.log(2) * x for x in (level.std(), level.min(), level.max())))
+            mean[:, :, lo] -= np.where(valid[:, :, lo], level[phone_utt][:, None], 0).astype(np.float32)
+            data["lf0_level"] = level
     tr_mean = mean[tr_p]
     tr_valid = valid[tr_p]
     o_mean = np.zeros(D, np.float32)
@@ -736,7 +802,7 @@ def train(args):
             n_static = streams[si]["vector_length"]
             lf0_cols[lo:hi] = True
             lf0_w[data["phrase_final"], :, lo:hi] *= args.lf0_final_weight
-            m, w = continuous_lf0(data, lo, n_static, is_speech, data["phrase_final"],
+            m, w = continuous_lf0(dict(data, mean=mean), lo, n_static, is_speech, data["phrase_final"],
                                   args.lf0_fill_weight, args.lf0_final_weight)
             lf0_target[:, :, lo:lo + n_static] = m
             lf0_w[:, :, lo:lo + n_static] = w
@@ -823,12 +889,64 @@ def train(args):
         print("Variance calibration (held-out error / predicted variance): median %.2f, range %.2f .. %.2f"
               % (np.median(c), c.min(), c.max()))
 
+    # ---- variation
+    # The network predicts averages, so its spectrum and tone move less than those of the
+    # speaker: the voice sounds muffled and flat. Make every coefficient move more, around
+    # its own mean, which stays the same.
+    gain = np.ones(D, np.float32)
+    centre = np.zeros(D, np.float32)
+    shift = np.zeros(D, np.float32)
+    if args.variation or args.lf0_variation:
+        sel = va_p[is_speech[va_p]]
+        pred = []
+        ac_net.eval()
+        with torch.no_grad():
+            for i in range(0, len(sel), 1024):
+                ph = torch.from_numpy(sel[i:i + 1024]).to(dev)
+                pred.append(torch.stack([ac_net(torch.cat([inputs(ph), eye[s].expand(len(ph), S)], dim=1))[:, :D]
+                                         for s in range(S)], dim=1).cpu().numpy())
+        pred = np.concatenate(pred)
+        for si, (lo, hi) in enumerate(layout):
+            n_static = streams[si]["vector_length"]
+            spectrum = si == 0 and n_static > 1
+            if not spectrum and si not in msd_streams:
+                continue
+            for j in range(1 if spectrum else 0, n_static):
+                ok = valid[sel][:, :, lo + j]
+                if ok.sum() < 100:
+                    continue
+                y = (mean[sel][:, :, lo + j][ok] - o_mean[lo + j]) / o_std[lo + j]
+                q = pred[:, :, lo + j][ok]
+                lost = max(y.std() / max(q.std(), 1e-3), 1.0)
+                if spectrum:
+                    g = lost ** args.variation
+                    if j > 1:
+                        # what the postfilter of the engine already does
+                        g /= 1 + args.beta
+                    g = min(max(g, 1 / (1 + args.beta) if j > 1 else 1.0), 1.6)
+                else:
+                    g = min(1 + args.lf0_variation * (lost - 1), 1.6)
+                # the same for the static value and its deltas
+                cols = lo + j + n_static * np.arange(streams[si]["num_windows"])
+                gain[cols] = g
+                centre[lo + j] = q.mean()
+            if spectrum:
+                # a sharper spectrum is also louder, and the loudest sounds would be clipped
+                q = pred[:, :, lo:lo + n_static].reshape(-1, n_static)
+                c, g, st = centre[lo:lo + n_static], gain[lo:lo + n_static], o_std[lo:lo + n_static]
+                mu = o_mean[lo:lo + n_static]
+                louder = loudness_change(q * st + mu, (c + (q - c) * g) * st + mu)
+                shift[lo] = -max(louder, 0.0)
+                print("Loudness: %.1f dB louder after the correction, compensated" % (louder * 20 / math.log(10)))
+            show = gain[lo + (1 if spectrum else 0):lo + n_static]
+            print("Variation of %s: multiplied by %s" % (streams[si]["name"], " ".join("%.2f" % g for g in show)))
+
     # ---- export
     wt = rd.WEIGHT_TYPES[args.dtype]
     ac_in_mean = np.concatenate([in_mean, np.zeros(S, np.float32)])
     ac_in_scale = np.concatenate([in_scale, np.ones(S, np.float32)])
-    full_mean = [o_mean, np.zeros(nmsd, np.float32)]
-    full_std = [o_std, np.ones(nmsd, np.float32)]
+    full_mean = [o_mean + o_std * centre * (1 - gain) + shift, np.zeros(nmsd, np.float32)]
+    full_std = [o_std * gain, np.ones(nmsd, np.float32)]
     # variance floor, as in HTS: a fraction of the global variance of every dimension
     floors = args.var_floor * np.maximum(glob_var, 1e-8)
     if predict_var:
@@ -947,16 +1065,27 @@ def make_parser():
                    help="even: remove the differences of speaking rate between the utterances and "
                         "keep long pauses from dominating the training of durations; "
                         "original: learn the durations as recorded")
+    p.add_argument("--dur-phone-weight", type=float, default=1.0,
+                   help="weight of the error of the duration of whole phones")
     p.add_argument("--vowels", choices=["voiced", "original"], default="voiced",
                    help="voiced: vowels whispered by the speaker are learned as voiced (needs --phonemes); "
                         "original: as recorded")
     p.add_argument("--lf0", choices=["smooth", "original"], default="smooth",
                    help="smooth: learn a continuous f0 contour, with its own weight in the training; "
                         "original: f0 of voiced states only, weighted as any other coefficient")
+    p.add_argument("--lf0-level", choices=["even", "original"], default="even",
+                   help="even: remove the differences of average pitch between the utterances; "
+                        "original: as recorded")
     p.add_argument("--lf0-weight", type=float, default=0.1, help="weight of the f0 loss (smooth)")
     p.add_argument("--lf0-fill-weight", type=float, default=0.3, help="weight of interpolated f0 (smooth)")
     p.add_argument("--lf0-final-weight", type=float, default=2.0,
                    help="weight of f0 in the last syllable of a phrase (smooth)")
+    p.add_argument("--variation", type=float, default=1.0,
+                   help="how much of the variation of the spectrum, lost by averaging, is restored (0 .. 1)")
+    p.add_argument("--lf0-variation", type=float, default=0.3,
+                   help="how much of the lost variation of f0 is restored (0 .. 1)")
+    p.add_argument("--beta", type=float, default=0.4,
+                   help="beta (postfilter) in voice.params; --variation takes it into account")
     p.add_argument("--phonemes", help="phonemes.xml of the language")
     p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
     p.add_argument("--eval-phones", type=int, default=5000)

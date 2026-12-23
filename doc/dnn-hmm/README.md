@@ -296,7 +296,10 @@ Kvalitet zvuka:
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
 - [x] Neujednačena brzina (Marija-beta): `dnn_tempo` = `even` (podrazumevano, 2026-12-23) —
       na Mariji-beta slušno u redu, ali merenje ne pokazuje jasan dobitak. Detalji ispod („Tempo“).
-- [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
+- [x] Trajanja: mreža uči i trajanje celog fonema (`--dur-phone-weight`, 2026-12-23). Detalji ispod.
+- [x] Mutan zvuk („kifla u ustima“): `dnn_variation`, a za stare glasove `clarity` (2026-12-23) —
+      slušni test (probni snimci): oba bolja. Detalji ispod („Mutan zvuk“).
+- [x] Ton različit od rečenice do rečenice: `dnn_lf0_level` = `even` (2026-12-23). Detalji ispod.
 
 Šapat na kraju rečenice (`dnn_vowels`, 2026-12-23):
 * Marija-beta je na tački prelazila u šapat. Mereno na 35 rečenica koje se završavaju
@@ -316,7 +319,7 @@ Ton (`dnn_lf0`):
   slog fraze ima duplu težinu; velike greške (oktavni skokovi u f0) utiču slabije (Huber).
 * lf0 ima svoju težinu u treningu (`--lf0-weight` 0.1). Ranije je bio samo 3 od 117 vrednosti
   u zajedničkoj grešci, pa je na učenje uticao vrlo malo.
-* `original`: kao pre ove izmene (bit-identičan `dnn.data`).
+* `original`: stari način.
 * Menja se samo faza `train`; format i engine su isti.
 * Sintetički test (poznata prava intonacija; 2 skupa, 3 poređenja, 8–10 epoha), greška tona na
   kraju fraze: 70 → 38, 107 → 50, 95 → 29 centi. Ukupna greška: 46 → 49, 78 → 48, 62 → 51 centi.
@@ -337,11 +340,51 @@ Ton (`dnn_lf0`):
   `lf0_rmse_cents_phrase_end`, `lf0_bias_cents_phrase_end` (iznad 0: glas je na kraju fraze viši
   nego na snimcima) i `lf0_rmse_cents` za trivijalni prediktor.
 
+Merenja ispod su na podacima napravljenim lokalno od Marijinih snimaka (1332 rečenice, 41 034 fonema;
+poravnanje modelom Marija-beta, f0 iz WORLD-a), na rečenicama van treninga.
+
+* Trajanje celog fonema: greška 37,3 → 31,7 ms, korelacija sa snimkom 0,735 → 0,801. Veća mreža za
+  trajanja je lošija (34,8 ms); jači dropout neznatno bolji (31,1), ali skraćuje pauze.
+* `dnn_lf0_level` = `even`: prosečna visina svake rečenice svodi se na prosek glasa, jer mreža iz teksta
+  ne može da zna da je rečenica pročitana višim glasom. Medijana greške tona unutar rečenice
+  173 → 168 centi, korelacija 0,46 → 0,49, spektar 4,80 → 4,77 dB. `original`: kao na snimcima.
+* Dropout 0,3 u mreži za zvuk je lošiji (5,01 umesto 4,78 dB).
+
+Mutan zvuk (`dnn_variation`, `dnn_lf0_variation`, `clarity`):
+* Vokoder nije uzrok. Rasipanje mgc koeficijenata u odnosu na snimak (1,00 = kao snimak), Marija, 24 rečenice:
+
+  | | c2–5 | c6–12 | c13–20 | c21–30 |
+  |---|---|---|---|---|
+  | snimak kroz vokoder, `beta` 0 | 1,01 | 1,01 | 1,04 | 1,04 |
+  | stabla, `beta` 0 | 0,81 | 0,67 | 0,59 | 0,59 |
+  | DNN, `beta` 0 | 0,77 | 0,64 | 0,55 | 0,56 |
+  | stabla, `beta` 0.4 | 1,13 | 0,92 | 0,77 | 0,72 |
+  | DNN, `beta` 0.4 | 1,07 | 0,87 | 0,72 | 0,67 |
+
+  Modeli predviđaju proseke, pa se spektar premalo pomera; `beta` pojačava sve koeficijente isto.
+* DNN: posle treninga se za svaki koeficijent izmeri koliko je pokreta izgubljeno i pri izvozu se to
+  nadoknadi (izlazni sloj mreže), uz uračunat `beta` iz `voice.params`. Engine i format su isti.
+  `dnn_variation`: 0 = isključeno, 1 = potpuno; `dnn_lf0_variation`: isto za ton (podrazumevano 0.3).
+  Rezultat na 13 rečenica van treninga (lokalni trening, `beta` 0.4): 0,95 / 0,98 / 0,96 / 0,94.
+  Oštriji spektar je i glasniji (≈ 1 dB), pa bi se najglasniji delovi odsecali; trener to sam nadoknadi.
+  `mgc_state_mcd_db` i `lf0_rmse_cents` u izveštaju zato malo **porastu** (4,78 → 4,88 dB): prosek je uvek
+  najmanja greška, ali zvuči mutno. Za poređenje sa starim izveštajima: `"dnn_variation": 0`.
+* `dnn_hidden` 512 umesto 256: spektar bolji ≈ 3 % (4,64 dB), ali znatno veći i sporiji model; nije uključeno.
+* Stari glasovi: novo podešavanje `clarity` u `voice.params` (0–1), **podrazumevano 1** (odluka 2026-12-23,
+  posle slušnog testa). Marija-beta sa stablima: c13–20 0,78 → 0,90, c21–30 0,71 → 0,81.
+  Ne važi za glas dok radi sa DNN-om. Ide kao zaseban PR.
+  * Time stari glasovi u novom RHVoice-u **više ne zvuče isto kao pre**. `clarity=0` vraća bit-identičan
+    zvuk (8 glasova × 2 frekvencije). O podrazumevanoj vrednosti u zvaničnom RHVoice-u odlučuje Olga.
+  * Provera na 67 glasova (24 kHz): bez odsecanja, glasnoća −0,9 do +1,1 dB (prosek −0,5).
+* Zaštita filtera (`clarity` i DNN glasovi): MLSA filter je stabilan samo do određene oštrine spektra
+  (oko 6 za Pade red 5). Bez zaštite je Michal-Rus sa `clarity=1` „pukao“ na punu glasnoću. Za svaki
+  okvir se proverava granica (5,5) i oštrina se smanjuje samo tu.
+
 Tempo (`dnn_tempo`):
 * `even`: izmeri se brzina svake rečenice (bez pauza, u odnosu na prosek istog fonema na
   istom mestu u frazi) i trajanja se svedu na prosečan tempo; uz to duge pauze imaju manju
   težinu, da ne dominiraju greškom. Promene tempa usred rečenice ovo ne ispravlja.
-* `original`: trajanja kao na snimcima (bit-identičan `dnn.data` kao pre ove izmene).
+* `original`: trajanja kao na snimcima.
 * Menja se samo faza `train`; format i engine su isti.
 * Sintetički test (3 skupa, 900 rečenica, tempo ±12 %), greška prema pravom prosečnom
   trajanju: 8,6 → 7,1 ms, 7,8 → 6,1 ms, 7,7 → 6,7 ms; prosečna pauza ostaje u okviru
@@ -519,6 +562,9 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 "dnn_tempo": "even",
 "dnn_vowels": "voiced",
 "dnn_lf0": "smooth",
+"dnn_lf0_level": "even",
+"dnn_variation": 1.0,
+"dnn_lf0_variation": 0.3,
 "dnn_device": "auto",
 "dnn_jobs": 0,
 "dnn_threads": 0,
@@ -529,6 +575,8 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 `dnn_tempo`: `even` = ujednačen tempo, `original` = kao na snimcima;
 `dnn_vowels`: `voiced` = samoglasnici se uče kao zvučni, `original` = kao na snimcima;
 `dnn_lf0`: `smooth` = neprekidna kriva tona, `original` = stari način;
+`dnn_lf0_level`: `even` = sve rečenice u proseku iste visine, `original` = kao na snimcima;
+`dnn_variation`, `dnn_lf0_variation`: 0–1, koliko se vraća izgubljenih pokreta spektra i tona;
 `dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
 imaju prednost nad `training.cfg`.
 
