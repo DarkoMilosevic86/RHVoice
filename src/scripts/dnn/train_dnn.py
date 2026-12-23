@@ -325,6 +325,67 @@ def split_utterances(n_utts, valid_every):
     return utt[utt % valid_every != 0], utt[utt % valid_every == 0]
 
 
+PAUSE_NAMES = ("pau", "sil")
+
+
+def analyse_tempo(data, tr_p, min_count=20, prior=15.0):
+    """Speaking rate of every utterance, pauses excluded.
+
+    The expected duration of a phone is the average one of the same phoneme in the
+    same position (distance from the end of the phrase, stress). The rate of an
+    utterance compares its phones with the expected ones; short utterances are pulled
+    towards 1, because a few phones say little about the rate.
+    Returns (is_speech, expected, rate), one value per phone; durations are in frames."""
+    meta = data["meta"]
+    names = meta["field_names"]
+    cols = [names.index(n) if n in names else -1 for n in ("name", "syl_pos_in_phrase_bw", "syl_stress")]
+    keys = []
+    for lab in data["distinct"]:
+        v = rd.split_label(str(lab), meta["leading"], meta["suffixes"])
+        if v is None or cols[0] < 0:
+            keys.append(("", "", ""))
+            continue
+        name, pos, stress = [v[c] if c >= 0 else "" for c in cols]
+        keys.append((name, pos if pos in ("1", "2") else "", stress))
+    speech_label = np.array([k[0] not in PAUSE_NAMES for k in keys])
+    phone_feat, phone_utt = data["phone_feat"], data["phone_utt"]
+    is_speech = speech_label[phone_feat]
+    total = data["dur"].sum(1).astype(np.float64)
+    train_speech = tr_p[is_speech[tr_p]]
+    if not len(train_speech):
+        raise SystemExit("No speech phones in the training data")
+
+    def group_means(groups):
+        ids = {g: i for i, g in enumerate(sorted(set(groups)))}
+        g = np.array([ids[x] for x in groups])[phone_feat]
+        n = np.bincount(g[train_speech], minlength=len(ids))
+        t = np.bincount(g[train_speech], weights=total[train_speech], minlength=len(ids))
+        return (t / np.maximum(n, 1))[g], n[g]
+
+    expected = np.full(len(total), total[train_speech].mean())
+    for groups in ([k[0] for k in keys], keys):
+        m, n = group_means(groups)
+        expected = np.where(n >= min_count, m, expected)
+    n_utts = len(data["utt_names"])
+    u = phone_utt[is_speech]
+    base = prior * total[train_speech].mean()
+    rate = ((np.bincount(u, weights=total[is_speech], minlength=n_utts) + base)
+            / (np.bincount(u, weights=expected[is_speech], minlength=n_utts) + base))
+    # keep the average rate of the voice
+    rate /= np.exp(np.log(rate[phone_utt[train_speech]]).mean())
+    return is_speech, expected, np.clip(rate, 0.5, 2.0)[phone_utt]
+
+
+def tempo_spread(total, expected, utt, min_phones=20):
+    """Standard deviation, in percent, of the speaking rate between utterances."""
+    n = np.bincount(utt)
+    ok = n >= min_phones
+    if ok.sum() < 2:
+        return None
+    r = np.bincount(utt, weights=total)[ok] / np.bincount(utt, weights=expected)[ok]
+    return float(np.std(np.log(np.maximum(r, 1e-3))) * 100)
+
+
 def build_torch_net(torch, n_in, hidden, layers, n_out, dropout):
     mods = []
     prev = n_in
@@ -400,6 +461,17 @@ def evaluate(model, data, idx, layout, msd_streams, frame_ms, mgc_stream=0):
     dur_true = data["dur"][idx]
     res = {}
     res["dur_rmse_ms_per_phone"] = float(np.sqrt(np.mean((dur_pred.sum(1) - dur_true.sum(1)) ** 2)) * frame_ms)
+    if "is_speech" in data:
+        # without pauses; the recorded durations are compared as they are, with their tempo
+        sp = data["is_speech"][idx]
+        pt, tt = dur_pred.sum(1)[sp], dur_true.sum(1)[sp]
+        res["dur_rmse_ms_per_speech_phone"] = float(np.sqrt(np.mean((pt - tt) ** 2)) * frame_ms)
+        if (~sp).any():
+            res["pause_mean_ms"] = float(dur_pred.sum(1)[~sp].mean() * frame_ms)
+            res["pause_mean_ms_recorded"] = float(dur_true.sum(1)[~sp].mean() * frame_ms)
+        ex, ut = data["expected_dur"][idx][sp], data["phone_utt"][idx][sp]
+        res["tempo_spread_percent"] = tempo_spread(pt, ex, ut)
+        res["tempo_spread_percent_recorded"] = tempo_spread(tt, ex, ut)
     ac = np.stack([np.stack([model.predict_acoustics(f, s) for s in range(S)]) for f in feats])
     mean, valid, voiced = data["mean"][idx], data["valid"][idx], data["voiced"][idx]
     _, msd_total = model.msd_offsets()
@@ -499,19 +571,42 @@ def train(args):
 
     # ---- duration
     dur = data["dur"]
-    d_mean = dur[tr_p].mean(0)
-    d_std = np.maximum(dur[tr_p].std(0), 1e-3)
+    is_speech, expected, rate = analyse_tempo(data, tr_p)
+    data["is_speech"], data["expected_dur"] = is_speech, expected
+    even = args.tempo == "even"
+    print("Tempo: %s; speaking rate of the utterances: spread %.1f %%, range %.2f .. %.2f; pauses: %.1f %% of phones"
+          % (args.tempo, np.std(np.log(rate[is_speech])) * 100, rate.min(), rate.max(), 100 * np.mean(~is_speech)))
+    dur_w = np.ones_like(dur)
+    if even:
+        # Learn the average rate of the speaker: remove the rate of every utterance.
+        dur = np.where(is_speech[:, None], dur / rate[:, None], dur).astype(np.float32)
+        # Long pauses must not dominate the error: normalize by the spread of the
+        # speech phones, and reduce the weight of the pauses. The full correction (without
+        # the square root) leaves them so little weight that they come out much too short.
+        tr_s, tr_pau = tr_p[is_speech[tr_p]], tr_p[~is_speech[tr_p]]
+        d_mean = dur[tr_s].mean(0)
+        d_std = np.maximum(dur[tr_s].std(0), 1e-3)
+        if len(tr_pau):
+            pau_ms = np.maximum(((dur[tr_pau] - d_mean) ** 2).mean(0), 1e-6)
+            dur_w[~is_speech] = np.minimum(d_std / np.sqrt(pau_ms), 1.0)
+    else:
+        d_mean = dur[tr_p].mean(0)
+        d_std = np.maximum(dur[tr_p].std(0), 1e-3)
+    dur_w = torch.from_numpy(dur_w).to(dev)
     dur_n = torch.from_numpy(((dur - d_mean) / d_std).astype(np.float32)).to(dev)
     tr_pt = torch.from_numpy(tr_p).to(dev)
     va_pt = torch.from_numpy(va_p).to(dev)
 
     def dur_batch(idx, training):
         ph = (tr_pt if training else va_pt)[torch.from_numpy(np.asarray(idx)).to(dev)]
-        return inputs(ph), dur_n[ph]
+        return inputs(ph), (dur_n[ph], dur_w[ph])
 
     dur_net = build_torch_net(torch, NF, args.dur_hidden, args.dur_layers, S, args.dropout).to(dev)
-    mse = torch.nn.MSELoss()
-    fit(torch, dur_net, dur_batch, len(tr_p), len(va_p), mse, args, "duration")
+
+    def dur_loss(out, target):
+        return (target[1] * (out - target[0]) ** 2).mean()
+
+    fit(torch, dur_net, dur_batch, len(tr_p), len(va_p), dur_loss, args, "duration")
 
     # ---- acoustics
     mean, valid, voiced = data["mean"], data["valid"], data["voiced"]
@@ -712,6 +807,10 @@ def make_parser():
                    help="predicted: the network predicts the variances (dnn.data version 2); "
                         "fixed: one table per state (version 1)")
     p.add_argument("--var-weight", type=float, default=0.5, help="weight of the variance loss")
+    p.add_argument("--tempo", choices=["even", "original"], default="even",
+                   help="even: remove the differences of speaking rate between the utterances and "
+                        "keep long pauses from dominating the training of durations; "
+                        "original: learn the durations as recorded")
     p.add_argument("--valid-every", type=int, default=20, help="every n-th utterance is held out")
     p.add_argument("--eval-phones", type=int, default=5000)
     p.add_argument("--seed", type=int, default=1)

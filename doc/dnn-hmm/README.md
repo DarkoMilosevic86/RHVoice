@@ -237,6 +237,27 @@ Hipoteze (redom po verovatnoći) i šta proveriti:
 Napomena: sinteza je deterministička — isti tekst uvek daje isti zvuk; različit rezultat
 daje samo novi trening (drugi seed / parametri).
 
+#### Drugi glas: Marija-beta (hrvatski, 2026-12-23), format v2
+
+Stari korpus od 1332 rečenice (41 016 fonema), f0: `rmvpe`, opseg 100–400 Hz (ručno, bez
+`guess-f0-range`), `dnn_variances=predicted`. `dnn.report.json` (2448 fonema za proveru, int8):
+
+| | DNN | trivijalni prediktor |
+|---|---|---|
+| trajanje, RMSE po fonemu (sa pauzama) | 103,1 ms | 306,5 ms |
+| mgc, MCD po stanju | 4,07 dB | 8,04 dB |
+| lf0, RMSE | 268 centi | — |
+| V/UV greška | 5,3 % | — |
+| kalibracija varijansi (medijana) | 0,98 | — |
+
+Slušni utisak: **nema metalnog zvuka**; **brzina se menja pri čitanju** (ni govornica na
+snimcima nije čitala ujednačeno). Nije čist dokaz da su to rešile varijanse: u odnosu na
+Kvetoslavu su drugačiji i glas i korpus (i možda metoda za f0). Čist test: isti glas sa
+`"dnn_variances": "fixed"`.
+
+Još 5000 rečenica generisanih OmniVoice-om nije korišćeno: ima mnogo neispravnih snimaka i
+segmentacija pada. Pre upotrebe ih treba filtrirati.
+
 #### Šta `train-dnn` radi i gde šta završava
 
 Pokreće se u radnom folderu glasa (gde su `training.cfg`, `data/`, `models/`), posle
@@ -268,12 +289,26 @@ izmene koda). Postojeći glasovi bez radnog foldera moraju se ponovo trenirati.
 
 Kvalitet zvuka:
 - [x] Varijanse koje predviđa mreža (format v2, 2026-12-22) — kandidat za metalni zvuk;
-      **čeka slušni test na pravom glasu**. Engine i dalje čita v1 (Kvetoslavin v1
+      na Mariji-beta nema metalnog zvuka (2026-12-23). Engine i dalje čita v1 (Kvetoslavin v1
       `dnn.data` daje bit-identičan zvuk kao pre). Detalji ispod („Varijanse“).
 - [ ] lf0: bolje modelovanje tona (dizanje glasa) — interpolirani lf0 kroz bezvučne delove
       pri treningu, posebna težina za kraj fraze
 - [ ] bap: proveriti usrednjavanje (zujav/metalan zvuk)
+- [x] Neujednačena brzina (Marija-beta): `dnn_tempo` = `even` (podrazumevano, 2026-12-23) —
+      **čeka slušni test na pravom glasu**. Detalji ispod („Tempo“).
 - [ ] Trajanja: modelovati trajanje fonema kao celine pa raspodeliti na stanja
+
+Tempo (`dnn_tempo`):
+* `even`: izmeri se brzina svake rečenice (bez pauza, u odnosu na prosek istog fonema na
+  istom mestu u frazi) i trajanja se svedu na prosečan tempo; uz to duge pauze imaju manju
+  težinu, da ne dominiraju greškom. Promene tempa usred rečenice ovo ne ispravlja.
+* `original`: trajanja kao na snimcima (bit-identičan `dnn.data` kao pre ove izmene).
+* Menja se samo faza `train`; format i engine su isti.
+* Sintetički test (3 skupa, 900 rečenica, tempo ±12 %), greška prema pravom prosečnom
+  trajanju: 8,6 → 7,1 ms, 7,8 → 6,1 ms, 7,7 → 6,7 ms; prosečna pauza ostaje u okviru
+  ≈ 10 % snimljene. Dobitak na pravom glasu tek treba proveriti.
+* Novo u `dnn.report.json`: `dur_rmse_ms_per_speech_phone` (bez pauza), `pause_mean_ms`,
+  `tempo_spread_percent` (razlike u brzini između rečenica: mreža i `_recorded` snimci).
 
 Veličina: međufajlove koje `export-voice` ostavlja (`*.pdf`, `*.win*`, `tree-*.inf`) ne
 diramo — to je postojeće ponašanje Olginih skripti, van ovog projekta.
@@ -377,6 +412,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 "dnn_dur_layers": 2,
 "dnn_dtype": "int8",
 "dnn_variances": "predicted",
+"dnn_tempo": "even",
 "dnn_device": "auto",
 "dnn_jobs": 0,
 "dnn_threads": 0,
@@ -384,6 +420,7 @@ Podešavanja mreže mogu u `training.cfg` (sve opciono, ovo su podrazumevane vre
 ```
 (`dnn_jobs`/`dnn_threads` = 0 znači "svi procesori"; `dnn_device`: `auto`, `cpu`, `cuda`;
 `dnn_variances`: `predicted` = mreža predviđa varijanse (v2), `fixed` = stari način (v1);
+`dnn_tempo`: `even` = ujednačen tempo, `original` = kao na snimcima;
 `dnn_questions` = putanja do drugog `.hed` fajla.) Opcije komandne linije `train-dnn`
 imaju prednost nad `training.cfg`.
 
