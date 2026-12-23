@@ -380,6 +380,27 @@ Mutan zvuk (`dnn_variation`, `dnn_lf0_variation`, `clarity`):
   (oko 6 za Pade red 5). Bez zaštite je Michal-Rus sa `clarity=1` „pukao“ na punu glasnoću. Za svaki
   okvir se proverava granica (5,5) i oštrina se smanjuje samo tu.
 
+Marija-beta sa svim novim podešavanjima (trening na VM, 2026-12-23). Slušni test na pesmi: DNN glas je
+**mnogo bolji od zvanične Marije** („dva različita sveta“). `dnn.report.json`, int8:
+
+| | prethodni trening | novi |
+|---|---|---|
+| trajanje, RMSE po fonemu (sa pauzama) | 110,9 ms | 95,1 ms |
+| trajanje, RMSE bez pauza | 45,2 ms | 47,2 ms |
+| prosečna pauza (snimci 664 ms) | 562 ms | 632 ms |
+| razlike u tempu između rečenica (snimci 3,6 %) | 4,6 % | 8,1 % |
+| mgc, MCD po stanju | 4,08 dB | 4,17 dB (očekivano zbog `dnn_variation`) |
+| lf0, RMSE | 264,6 centi | 276,3 centi (delom zbog `dnn_lf0_level` i `dnn_lf0_variation`) |
+| ton na kraju fraze u odnosu na snimke | +32 centi | +15 centi |
+| V/UV greška | 4,6 % | 4,4 % |
+
+* Tempo: provereno na lokalnim podacima, po 4 treninga (različit seed), samo mreža za trajanja.
+  Sa `--dur-phone-weight` 1 umesto 0 razlike u tempu su 3,8 → 5,0 % (snimci 4,0 %), ali više prate
+  snimke (korelacija 0,05 → 0,44), a greška bez pauza je 30,6 → 29,9 ms. Zato podrazumevana vrednost ostaje 1.
+* `tempo_spread_percent` je nepouzdan: računa se samo iz rečenica sa bar 20 fonema, a takvih je u
+  lokalnom skupu za proveru svega 13. Skok na 8,1 % na VM time nije
+  objašnjen do kraja, ali se ne čuje: brzina na slušnom testu više ne „preskače“. Tempo se ne dira.
+
 Tempo (`dnn_tempo`):
 * `even`: izmeri se brzina svake rečenice (bez pauza, u odnosu na prosek istog fonema na
   istom mestu u frazi) i trajanja se svedu na prosečan tempo; uz to duge pauze imaju manju
